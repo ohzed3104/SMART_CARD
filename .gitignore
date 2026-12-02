@@ -1,2 +1,10 @@
 /target/
+/target_test-classes/
+/frontend/node_modules/
+/frontend/dist/
+/.demo-runtime/
 /salon-data/
+.env
+*.pending
+.DS_Store
+.vscode/*.log

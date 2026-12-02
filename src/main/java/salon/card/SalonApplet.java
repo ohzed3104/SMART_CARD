@@ -113,6 +113,7 @@ public final class SalonApplet extends Applet {
         short read = 0;
         short offset = apdu.getOffsetCdata();
         while (count > 0) {
+            if ((short) (read + count) > length) ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
             read = Util.arrayCopyNonAtomic(buffer, offset, frame, (short) (read + 2), count);
             read -= 2;
             if (read == length) break;

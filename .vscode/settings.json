@@ -1,0 +1,16 @@
+{
+  "java.configuration.updateBuildConfiguration": "automatic",
+  "java.import.maven.enabled": true,
+  "java.import.gradle.enabled": false,
+  "java.configuration.runtimes": [
+    {
+      "name": "JavaSE-17",
+      "path": "C:\\Program Files\\Eclipse Adoptium\\jdk-17.0.21.10002-hotspot",
+      "default": true
+    }
+  ],
+  "java.project.resourceFilters": ["node_modules", "target", "salon-data"],
+  "java.server.launchMode": "Standard",
+  "files.exclude": {"**/target": true, "**/salon-data": true},
+  "search.exclude": {"**/target": true, "**/salon-data": true}
+}

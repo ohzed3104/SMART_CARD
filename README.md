@@ -1,40 +1,107 @@
-# Thẻ khách hàng tiệm tóc
+# Salon Smart Card — Demo thẻ ảo
 
-Applet Java Card và chương trình Java dòng lệnh cho các thao tác hồ sơ, ví trả trước và đổi điểm. Xem [kế hoạch](KE_HOACH_TRIEN_KHAI.md) và [đặc tả APDU](DAC_TA_JAVA_CARD.md).
+Demo hệ thống thẻ thành viên trả trước cho tiệm tóc bằng Java Card + jCardSim + React. Bài demo **không cần thẻ vật lý, JCIDE, CAP hay đầu đọc PC/SC**.
 
-## Biên dịch và chạy demo mô phỏng
+## Chạy nhanh
 
-Cần JDK 17 và PowerShell. Script tải jCardSim vào thư mục build ở lần đầu. Nếu đã tải JAR, truyền đường dẫn qua tham số JCardSimJar.
-
-```powershell
-.\build.ps1 -Test
-.\build.ps1 -JCardSimJar 'C:\duong-dan\jcardsim-3.0.6.0.jar' -Test
-```
-
-Dùng `-BuildDirectory` để chọn thư mục build khác nếu JDK thiếu quyền ghi vào thư mục dự án.
-
-Chạy `-Test` để trình bày demo thẻ ảo ngay trong terminal. Kịch bản tự cài applet với khóa thử và in từng bước từ cấp hồ sơ, nạp 40.000 đồng, thanh toán 15.000 đồng và đổi điểm đến đối soát khi mất phản hồi. Kịch bản kết thúc bằng kiểm tra khóa PIN, giữ nguyên số dư khi mở khóa và từ chối APDU sửa hoặc phát lại.
-
-## Chạy chương trình quầy với đầu đọc PC/SC
-
-Ứng dụng yêu cầu applet đã cài trên thiết bị. Build trên JDK tạo lớp cho mô phỏng và máy quầy. Tạo CAP riêng từ gói salon.card bằng Oracle JCDK tương thích thiết bị. Applet cần AES-128 CMAC, AES CBC, nguồn ngẫu nhiên, khóa phiên transient và đủ dung lượng commit. Dùng AID applet F053414C4F4E01. Dữ liệu cài applet cần một khóa bootstrap AES 16 byte riêng cho thẻ qua công cụ cấp phát đã được xác thực và mã hóa.
+Mở PowerShell tại thư mục chứa `pom.xml`:
 
 ```powershell
-java -cp target/classes salon.terminal.Main personalize 1000000 1:10,2:20
-java -cp target/classes salon.terminal.Main enroll 0000000000000001 'Nguyễn Văn An'
-java -cp target/classes salon.terminal.Main change-pin
-java -cp target/classes salon.terminal.Main profile
-java -cp target/classes salon.terminal.Main attach-photo 'C:\duong-dan\anh.jpg'
-java -cp target/classes salon.terminal.Main credit 100000
-java -cp target/classes salon.terminal.Main debit 50000 50000
-java -cp target/classes salon.terminal.Main redeem 1
-java -cp target/classes salon.terminal.Main verify-status
+.\check-env.ps1
+.\start-demo.ps1
 ```
 
-Mỗi lần chạy nhập khóa tương ứng và PIN khi chương trình yêu cầu. Cất khóa bootstrap, khóa gốc quản trị và khóa gốc quầy riêng. Nhân viên phải xác nhận đã nhận tiền khi nạp tiền. Lệnh attach-photo lưu ảnh JPEG theo mã khách trên máy quầy sau khi xác thực quản trị và PIN. Lệnh profile hiển thị đường dẫn ảnh sau khi xác thực và đọc được mã khách. Quyền tệp ảnh thuộc hệ điều hành máy quầy.
+Mở trình duyệt tại:
 
-Lệnh retry gửi lại giao dịch chờ sau khi khách nhập PIN. Lệnh reconcile với khóa quản trị kiểm tra kết quả gần nhất và chỉ xóa bản ghi chờ nếu khớp. Dùng chung thư mục làm việc tại quầy để giữ hồ sơ giao dịch chờ giữa các lần gọi.
+- Giao diện: http://localhost:5173
+- API health: http://localhost:8081/api/health
 
-## Giới hạn nghiệm thu
+Dừng:
 
-Danh mục dịch vụ cố định khi cá thể hóa. Mô phỏng chạy với dữ liệu thử và kiểm tra mất phản hồi sau khi thực thi. CAP, tương thích bộ nhớ thật và mất nguồn vật lý cần nghiệm thu trên mẫu thẻ đích. Máy chủ, đối soát nhiều quầy và ảnh trên chip thuộc bản mở rộng.
+```powershell
+.\stop-demo.ps1
+```
+
+Smoke test API:
+
+```powershell
+.\test-demo.ps1
+```
+
+## Kiểm tra build
+
+```powershell
+mvn clean test
+```
+
+Cuối output cần có:
+
+```text
+PASS: demo jCardSim
+BUILD SUCCESS
+```
+
+Frontend:
+
+```powershell
+cd frontend
+npm install
+npm run build
+```
+
+## Demo gồm những gì?
+
+- Quầy giao dịch: quẹt thẻ ảo, xem hồ sơ/số dư/điểm, nạp tiền, thanh toán, đổi điểm.
+- Admin: xem trạng thái, reset và cá thể hóa lại session demo.
+- Database: xem log mirror của phiên demo.
+- Applet: AES-CMAC, AES-CBC, counter chống replay, PIN, ví tiền và điểm.
+
+## Kiến trúc
+
+```text
+React/Vite (5173)
+    → DemoServer Java (8081)
+    → SecureCard / APDU
+    → SalonApplet
+    → jCardSim
+```
+
+## Đọc dự án
+
+Đọc theo thứ tự:
+
+1. [ONBOARDING.md](ONBOARDING.md) — cài môi trường, chạy repo, đọc cấu trúc.
+2. [DEMO_SCRIPT.md](DEMO_SCRIPT.md) — kịch bản thuyết trình.
+3. [SalonApplet.java](src/main/java/salon/card/SalonApplet.java) — applet và APDU.
+4. [Wallet.java](src/main/java/salon/card/Wallet.java) — số dư/điểm/chống trùng.
+5. [SecureCard.java](src/main/java/salon/terminal/SecureCard.java) — crypto/session.
+6. [VirtualCardService.java](src/main/java/salon/terminal/VirtualCardService.java) — tạo và gọi thẻ ảo.
+7. [DemoServer.java](src/main/java/salon/terminal/DemoServer.java) — API local.
+8. [SimulatorSmoke.java](src/test/java/salon/terminal/SimulatorSmoke.java) — regression scenario.
+9. [frontend/src/main.tsx](frontend/src/main.tsx) — giao diện React.
+
+## Môi trường
+
+Bắt buộc:
+
+- JDK 17
+- Maven 3.9+
+- Node.js/npm
+- Windows PowerShell
+
+Tùy chọn:
+
+- Docker Desktop/PostgreSQL/pgAdmin
+- JCIDE/JCDK cho thẻ thật (ngoài phạm vi demo)
+
+## Cổng và lỗi thường gặp
+
+- API mặc định dùng `8081` vì một số máy đã có Apache ở `8080`.
+- Nếu cổng bận: `./start-demo.ps1 -ApiPort 8083`; đặt `$env:VITE_API_URL='http://localhost:8083'` trước khi chạy Vite.
+- `mvn` không nhận: mở terminal mới sau khi cài Maven.
+- Java sai version: dùng JDK 17 và kiểm tra `java -version`.
+- Không commit `.env`, khóa/PIN, `node_modules`, `target` hoặc `.demo-runtime`.
+
+## Phạm vi và giới hạn
+
+Dữ liệu thẻ là dữ liệu thật của applet trong jCardSim; UI không tự cộng số dư. PostgreSQL/pgAdmin là mirror tùy chọn. Chạy production hoặc thẻ thật cần CAP, JCDK, PC/SC, phần cứng, quản lý khóa và kiểm thử riêng.
