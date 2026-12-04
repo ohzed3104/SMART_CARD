@@ -1,28 +1,45 @@
 package salon.terminal;
 
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.google.gson.JsonSyntaxException;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
-import java.util.List;
-import java.util.regex.Matcher;
+import java.util.Map;
 import java.util.regex.Pattern;
 
-/** Local-only API for the React demo; all card operations use the real jCardSim applet. */
+/** Local-only REST API for the multi-portal React demo; all card ops run on real jCardSim SalonApplet. */
 public final class DemoServer {
     private static final Pattern LOCAL_ORIGIN = Pattern.compile("^https?://(localhost|127\\.0\\.0\\.1)(:\\d+)?$");
+    private static final Gson GSON = new GsonBuilder().serializeNulls().create();
 
-    private final VirtualCardService card = new VirtualCardService();
+    private final AuthService auth = new AuthService();
+    private final PostgresMirror postgres = new PostgresMirror();
+    private final CardFleetService fleet = new CardFleetService(postgres);
 
     private DemoServer() {}
 
     public static void main(String[] args) throws Exception {
         DemoServer app = new DemoServer();
+        app.fleet.ensureInitialized();
         int port = args.length > 0 ? Integer.parseInt(args[0]) : 8081;
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
+
+        // System & Auth
         server.createContext("/api/health", app::health);
+        server.createContext("/api/auth/accounts", app::demoAccounts);
+        server.createContext("/api/auth/login", app::login);
+        server.createContext("/api/auth/logout", app::logout);
+        server.createContext("/api/auth/me", app::me);
+
+        // Card & Staff POS operations
         server.createContext("/api/card/state", app::state);
         server.createContext("/api/card/tap", app::tap);
         server.createContext("/api/card/reset", app::reset);
@@ -32,345 +49,595 @@ public final class DemoServer {
         server.createContext("/api/card/verify-pin", app::verifyPin);
         server.createContext("/api/card/change-pin", app::changePin);
         server.createContext("/api/card/idempotency-demo", app::idempotencyDemo);
-        server.createContext("/api/admin/overview", app::overview);
+        server.createContext("/api/card/photo", app::getPhoto);
+
+        // Anti-mistake Top-up flow for Staff
+        server.createContext("/api/staff/topup/challenge", app::topupChallenge);
+        server.createContext("/api/staff/topup/confirm", app::topupConfirm);
+
+        // Admin Portal (RBAC: ADMIN role required when authenticated)
+        server.createContext("/api/admin/overview", app::adminOverview);
+        server.createContext("/api/admin/cards/issue", app::issueCard);
+        server.createContext("/api/admin/cards/reissue", app::reissueCard);
         server.createContext("/api/admin/profile", app::updateProfile);
+        server.createContext("/api/admin/photo", app::uploadPhoto);
         server.createContext("/api/admin/lock-pin", app::lockPin);
         server.createContext("/api/admin/unblock-pin", app::unblockPin);
+        server.createContext("/api/admin/postgres/probe", app::probePostgres);
+
+        // Security & Attack Lab
+        server.createContext("/api/lab/replay", app::labReplay);
+        server.createContext("/api/lab/tamper", app::labTamper);
+        server.createContext("/api/lab/network-drop", app::labNetworkDrop);
+        server.createContext("/api/lab/retry", app::labRetry);
+        server.createContext("/api/lab/reconcile", app::labReconcile);
+
+        // Database / Audit Mirror
         server.createContext("/api/database/overview", app::overview);
+
         server.start();
-        System.out.println("Virtual card API: http://localhost:" + port);
+        System.out.println("Virtual card API: http://localhost:" + port + " (" + app.postgres.statusMessage() + ")");
     }
 
-    private void health(HttpExchange exchange) throws IOException {
-        if (!method(exchange, "GET")) return;
-        respond(exchange, 200, "{\"ok\":true,\"mode\":\"virtual\"}");
+    private void health(HttpExchange ex) throws IOException {
+        if (!method(ex, "GET")) return;
+        respondJson(ex, 200, Map.of(
+                "ok", true,
+                "mode", "virtual",
+                "postgres", postgres.isConnected(),
+                "mirrorStatus", postgres.statusMessage()
+        ));
     }
 
-    private void state(HttpExchange exchange) throws IOException {
-        if (!method(exchange, "GET")) return;
+    private void demoAccounts(HttpExchange ex) throws IOException {
+        if (!method(ex, "GET")) return;
+        respondJson(ex, 200, Map.of("accounts", auth.demoAccounts()));
+    }
+
+    private void login(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
         try {
-            respond(exchange, 200, json(card.state()));
+            JsonObject body = readJson(ex);
+            AuthService.SessionInfo session = auth.login(optString(body, "username"), optString(body, "password"));
+            respondJson(ex, 200, session);
         } catch (Exception e) {
-            error(exchange, e);
+            error(ex, 401, e);
         }
     }
 
-    private void tap(HttpExchange exchange) throws IOException {
-        if (!method(exchange, "POST")) return;
+    private void logout(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        auth.logout(ex.getRequestHeaders().getFirst("X-Session-Token"));
+        respondJson(ex, 200, Map.of("ok", true));
+    }
+
+    private void me(HttpExchange ex) throws IOException {
+        if (!method(ex, "GET")) return;
+        AuthService.SessionInfo session = resolveSession(ex);
+        if (session == null) {
+            respondJson(ex, 401, Map.of("error", "Chưa đăng nhập"));
+            return;
+        }
+        respondJson(ex, 200, session);
+    }
+
+    private void state(HttpExchange ex) throws IOException {
+        if (!method(ex, "GET")) return;
         try {
-            respond(exchange, 200, json(card.tap()));
+            respondJson(ex, 200, fleet.state(queryParam(ex, "cardId")));
         } catch (Exception e) {
-            error(exchange, e);
+            error(ex, 400, e);
         }
     }
 
-    private void reset(HttpExchange exchange) throws IOException {
-        if (!method(exchange, "POST")) return;
+    private void tap(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
         try {
-            respond(exchange, 200, json(card.reset()));
+            JsonObject body = readJson(ex);
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.tap(optString(body, "cardId"), actorId(actor), actorName(actor)));
         } catch (Exception e) {
-            error(exchange, e);
+            error(ex, 400, e);
         }
     }
 
-    private void credit(HttpExchange exchange) throws IOException {
-        if (!method(exchange, "POST")) return;
+    private void reset(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
         try {
-            String body = readBody(exchange);
-            int amount = parseRequiredInt(body, "amount", 1, 1_000_000, "Số tiền");
-            String pin = parseOptionalString(body, "pin");
-            respond(exchange, 200, json(card.credit(amount, pin)));
+            JsonObject body = readJson(ex);
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.reset(optString(body, "cardId"), actorId(actor), actorName(actor)));
         } catch (Exception e) {
-            error(exchange, e);
+            error(ex, 400, e);
         }
     }
 
-    private void debit(HttpExchange exchange) throws IOException {
-        if (!method(exchange, "POST")) return;
+    private void credit(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
         try {
-            String body = readBody(exchange);
-            int amount = parseRequiredInt(body, "amount", 1, 1_000_000, "Số tiền");
-            Integer eligible = parseOptionalInt(body, "eligibleAmount");
-            String pin = parseOptionalString(body, "pin");
-            respond(exchange, 200, json(card.debit(amount, eligible, pin)));
+            JsonObject body = readJson(ex);
+            int amount = reqInt(body, "amount");
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.credit(
+                    optString(body, "cardId"),
+                    amount,
+                    optString(body, "pin"),
+                    optString(body, "receiptCode"),
+                    optString(body, "paymentMethod"),
+                    optString(body, "note"),
+                    actorId(actor),
+                    actorName(actor)
+            ));
         } catch (Exception e) {
-            error(exchange, e);
+            error(ex, 400, e);
         }
     }
 
-    private void redeem(HttpExchange exchange) throws IOException {
-        if (!method(exchange, "POST")) return;
+    private void topupChallenge(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        AuthService.SessionInfo actor = requireAuth(ex);
+        if (actor == null) return;
         try {
-            String body = readBody(exchange);
-            Integer serviceId = parseOptionalInt(body, "serviceId");
-            String pin = parseOptionalString(body, "pin");
-            respond(exchange, 200, json(card.redeem(serviceId == null ? 1 : serviceId, pin)));
+            JsonObject body = readJson(ex);
+            String cardId = optString(body, "cardId");
+            int amount = reqInt(body, "amount");
+            CardFleetService.CardState current = fleet.state(cardId);
+            if (current.revoked()) throw new IllegalStateException("Thẻ đã bị thu hồi");
+            if (current.pinLocked()) throw new IllegalStateException("Thẻ đang bị khóa PIN");
+            if (amount < 1 || amount > current.limit()) {
+                throw new IllegalArgumentException("Số tiền nạp phải từ 1 đến " + current.limit() + " đồng");
+            }
+            if ((long) current.balance() + amount > current.limit()) {
+                throw new IllegalArgumentException("Số dư sau nạp vượt hạn mức ví tối đa " + current.limit() + " đồng");
+            }
+            AuthService.TopupChallenge challenge = auth.createTopupChallenge(
+                    current.cardId(),
+                    current.name(),
+                    amount,
+                    optString(body, "paymentMethod"),
+                    optString(body, "note"),
+                    actor
+            );
+            respondJson(ex, 200, challenge);
         } catch (Exception e) {
-            error(exchange, e);
+            error(ex, 400, e);
         }
     }
 
-    private void verifyPin(HttpExchange exchange) throws IOException {
-        if (!method(exchange, "POST")) return;
+    private void topupConfirm(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        AuthService.SessionInfo actor = requireAuth(ex);
+        if (actor == null) return;
         try {
-            String body = readBody(exchange);
-            String pin = parseOptionalString(body, "pin");
-            respond(exchange, 200, json(card.verifyPinDemo(pin)));
+            JsonObject body = readJson(ex);
+            String challengeId = optString(body, "challengeId");
+            String confirmCode = optString(body, "confirmCode");
+            String cardId = optString(body, "cardId");
+            int amount = reqInt(body, "amount");
+            AuthService.TopupChallenge verified = auth.consumeTopupChallenge(challengeId, confirmCode, cardId, amount, actor);
+            CardFleetService.CardState after = fleet.credit(
+                    verified.cardId(),
+                    verified.amount(),
+                    optString(body, "pin"),
+                    verified.code(),
+                    verified.paymentMethod(),
+                    verified.note(),
+                    actor.username(),
+                    actor.fullName()
+            );
+            respondJson(ex, 200, after);
         } catch (Exception e) {
-            error(exchange, e);
+            error(ex, 400, e);
         }
     }
 
-    private void changePin(HttpExchange exchange) throws IOException {
-        if (!method(exchange, "POST")) return;
+    private void debit(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
         try {
-            String body = readBody(exchange);
-            String oldPin = parseOptionalString(body, "currentPin");
-            String newPin = parseOptionalString(body, "newPin");
-            respond(exchange, 200, json(card.changePin(oldPin, newPin)));
+            JsonObject body = readJson(ex);
+            int amount = reqInt(body, "amount");
+            Integer eligible = optInt(body, "eligibleAmount");
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.debit(
+                    optString(body, "cardId"),
+                    amount,
+                    eligible,
+                    optString(body, "pin"),
+                    optString(body, "note"),
+                    actorId(actor),
+                    actorName(actor)
+            ));
         } catch (Exception e) {
-            error(exchange, e);
+            error(ex, 400, e);
         }
     }
 
-    private void idempotencyDemo(HttpExchange exchange) throws IOException {
-        if (!method(exchange, "POST")) return;
+    private void redeem(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
         try {
-            String body = readBody(exchange);
-            Integer amount = parseOptionalInt(body, "amount");
-            respond(exchange, 200, json(card.idempotencyDemo(amount == null ? 10_000 : amount)));
+            JsonObject body = readJson(ex);
+            Integer serviceId = optInt(body, "serviceId");
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.redeem(
+                    optString(body, "cardId"),
+                    serviceId == null ? 1 : serviceId,
+                    optString(body, "pin"),
+                    actorId(actor),
+                    actorName(actor)
+            ));
         } catch (Exception e) {
-            error(exchange, e);
+            error(ex, 400, e);
         }
     }
 
-    private void updateProfile(HttpExchange exchange) throws IOException {
-        if (!method(exchange, "POST")) return;
+    private void verifyPin(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
         try {
-            String body = readBody(exchange);
-            String name = parseOptionalString(body, "name");
-            int tier = parseRequiredInt(body, "tier", 0, 2, "Hạng thành viên");
-            respond(exchange, 200, json(card.updateProfile(name, tier)));
+            JsonObject body = readJson(ex);
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.verifyPinDemo(
+                    optString(body, "cardId"),
+                    optString(body, "pin"),
+                    actorId(actor),
+                    actorName(actor)
+            ));
         } catch (Exception e) {
-            error(exchange, e);
+            error(ex, 400, e);
         }
     }
 
-    private void lockPin(HttpExchange exchange) throws IOException {
-        if (!method(exchange, "POST")) return;
+    private void changePin(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
         try {
-            respond(exchange, 200, json(card.lockPinDemo()));
+            JsonObject body = readJson(ex);
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.changePin(
+                    optString(body, "cardId"),
+                    optString(body, "currentPin"),
+                    optString(body, "newPin"),
+                    actorId(actor),
+                    actorName(actor)
+            ));
         } catch (Exception e) {
-            error(exchange, e);
+            error(ex, 400, e);
         }
     }
 
-    private void unblockPin(HttpExchange exchange) throws IOException {
-        if (!method(exchange, "POST")) return;
+    private void idempotencyDemo(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
         try {
-            respond(exchange, 200, json(card.unblockPinDemo()));
+            JsonObject body = readJson(ex);
+            Integer amount = optInt(body, "amount");
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.idempotencyDemo(
+                    optString(body, "cardId"),
+                    amount == null ? 10_000 : amount,
+                    actorId(actor),
+                    actorName(actor)
+            ));
         } catch (Exception e) {
-            error(exchange, e);
+            error(ex, 400, e);
         }
     }
 
-    private void overview(HttpExchange exchange) throws IOException {
-        if (!method(exchange, "GET")) return;
+    private void getPhoto(HttpExchange ex) throws IOException {
+        if (!method(ex, "GET")) return;
         try {
-            VirtualCardService.CardState current = card.state();
-            String body = "{\"connected\":true,\"source\":\"jCardSim mirror\",\"card\":" + json(current)
-                    + ",\"services\":" + jsonServices(VirtualCardService.CATALOG)
-                    + ",\"transactions\":" + jsonHistory(card.history()) + "}";
-            respond(exchange, 200, body);
+            CardFleetService.PhotoPayload photo = fleet.readPhoto(queryParam(ex, "cardId"));
+            if (photo == null) {
+                respondJson(ex, 404, Map.of("error", "Chưa có ảnh hồ sơ"));
+                return;
+            }
+            addCorsHeaders(ex);
+            ex.getResponseHeaders().set("Content-Type", photo.contentType());
+            ex.getResponseHeaders().set("Cache-Control", "no-store");
+            ex.sendResponseHeaders(200, photo.bytes().length);
+            try (var out = ex.getResponseBody()) {
+                out.write(photo.bytes());
+            }
         } catch (Exception e) {
-            error(exchange, e);
+            error(ex, 400, e);
         }
     }
 
-    private static String readBody(HttpExchange exchange) throws IOException {
-        return new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+    private void adminOverview(HttpExchange ex) throws IOException {
+        if (!method(ex, "GET")) return;
+        if (!requireAdmin(ex)) return;
+        try {
+            respondJson(ex, 200, fleet.overview(queryParam(ex, "cardId")));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
     }
 
-    private static int parseRequiredInt(String body, String key, int min, int max, String label) {
-        Integer value = parseOptionalInt(body, key);
-        if (value == null) throw new IllegalArgumentException(label + " phải là số nguyên hợp lệ");
-        if (value < min || value > max) {
-            throw new IllegalArgumentException(label + " phải nằm trong khoảng " + min + " đến " + max);
+    private void issueCard(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
+        try {
+            JsonObject body = readJson(ex);
+            AuthService.SessionInfo actor = resolveSession(ex);
+            String name = optString(body, "name");
+            int tier = optInt(body, "tier") == null ? 0 : optInt(body, "tier");
+            int limit = optInt(body, "limit") == null ? 1_000_000 : optInt(body, "limit");
+            String pin = optString(body, "pin");
+            respondJson(ex, 200, fleet.issueCard(name, tier, limit, pin, actorId(actor), actorName(actor)));
+        } catch (Exception e) {
+            error(ex, 400, e);
         }
+    }
+
+    private void reissueCard(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
+        try {
+            JsonObject body = readJson(ex);
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.reissueCard(optString(body, "cardId"), actorId(actor), actorName(actor)));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void updateProfile(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
+        try {
+            JsonObject body = readJson(ex);
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.updateProfile(
+                    optString(body, "cardId"),
+                    optString(body, "name"),
+                    reqInt(body, "tier"),
+                    actorId(actor),
+                    actorName(actor)
+            ));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void uploadPhoto(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
+        try {
+            JsonObject body = readJson(ex);
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.uploadPhoto(
+                    optString(body, "cardId"),
+                    optString(body, "dataUrl"),
+                    actorId(actor),
+                    actorName(actor)
+            ));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void lockPin(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        try {
+            JsonObject body = readJson(ex);
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.lockPinDemo(optString(body, "cardId"), actorId(actor), actorName(actor)));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void unblockPin(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
+        try {
+            JsonObject body = readJson(ex);
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.unblockPinDemo(optString(body, "cardId"), actorId(actor), actorName(actor)));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void probePostgres(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
+        boolean ok = postgres.probe();
+        respondJson(ex, 200, Map.of("connected", ok, "status", postgres.statusMessage()));
+    }
+
+    private void labReplay(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        try {
+            JsonObject body = readJson(ex);
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.simulateReplayAttack(optString(body, "cardId"), actorId(actor), actorName(actor)));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void labTamper(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        try {
+            JsonObject body = readJson(ex);
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.simulateTamperAttack(optString(body, "cardId"), actorId(actor), actorName(actor)));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void labNetworkDrop(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        try {
+            JsonObject body = readJson(ex);
+            Integer amount = optInt(body, "amount");
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.simulateNetworkDrop(
+                    optString(body, "cardId"),
+                    amount == null ? 10_000 : amount,
+                    actorId(actor),
+                    actorName(actor)
+            ));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void labRetry(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        try {
+            JsonObject body = readJson(ex);
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.retryPending(
+                    optString(body, "cardId"),
+                    optString(body, "pin"),
+                    actorId(actor),
+                    actorName(actor)
+            ));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void labReconcile(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
+        try {
+            JsonObject body = readJson(ex);
+            AuthService.SessionInfo actor = resolveSession(ex);
+            respondJson(ex, 200, fleet.reconcilePending(optString(body, "cardId"), actorId(actor), actorName(actor)));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void overview(HttpExchange ex) throws IOException {
+        if (!method(ex, "GET")) return;
+        try {
+            respondJson(ex, 200, fleet.overview(queryParam(ex, "cardId")));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private AuthService.SessionInfo resolveSession(HttpExchange ex) {
+        return auth.resolve(ex.getRequestHeaders().getFirst("X-Session-Token"));
+    }
+
+    private AuthService.SessionInfo requireAuth(HttpExchange ex) throws IOException {
+        AuthService.SessionInfo session = resolveSession(ex);
+        if (session == null) {
+            respondJson(ex, 401, Map.of("error", "Vui lòng đăng nhập trước khi thực hiện thao tác này"));
+            return null;
+        }
+        return session;
+    }
+
+    private boolean requireAdmin(HttpExchange ex) throws IOException {
+        String token = ex.getRequestHeaders().getFirst("X-Session-Token");
+        if (token == null || token.isBlank()) {
+            respondJson(ex, 401, Map.of("error", "Cần đăng nhập tài khoản Quản trị viên (ADMIN)"));
+            return false;
+        }
+        AuthService.SessionInfo session = auth.resolve(token);
+        if (session == null) {
+            respondJson(ex, 401, Map.of("error", "Phiên đăng nhập không hợp lệ hoặc đã hết hạn"));
+            return false;
+        }
+        if (!session.isAdmin()) {
+            respondJson(ex, 403, Map.of("error", "Không đủ quyền (403 Forbidden): Chỉ tài khoản ADMIN mới được phép thực hiện thao tác này"));
+            return false;
+        }
+        return true;
+    }
+
+    private static String actorId(AuthService.SessionInfo s) {
+        return s == null ? "demo-cli" : s.username();
+    }
+
+    private static String actorName(AuthService.SessionInfo s) {
+        return s == null ? "Demo CLI" : s.fullName();
+    }
+
+    private static JsonObject readJson(HttpExchange ex) throws IOException {
+        String raw = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8).trim();
+        if (raw.isEmpty()) return new JsonObject();
+        try {
+            return JsonParser.parseString(raw).getAsJsonObject();
+        } catch (JsonSyntaxException | IllegalStateException e) {
+            throw new IllegalArgumentException("Payload JSON không hợp lệ");
+        }
+    }
+
+    private static String optString(JsonObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return null;
+        return obj.get(key).getAsString();
+    }
+
+    private static Integer optInt(JsonObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return null;
+        try {
+            double d = obj.get(key).getAsDouble();
+            if (d != Math.floor(d) || d < Integer.MIN_VALUE || d > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("Trường " + key + " phải là số nguyên hợp lệ");
+            }
+            return (int) d;
+        } catch (NumberFormatException | UnsupportedOperationException e) {
+            throw new IllegalArgumentException("Trường " + key + " phải là số nguyên hợp lệ");
+        }
+    }
+
+    private static int reqInt(JsonObject obj, String key) {
+        Integer value = optInt(obj, key);
+        if (value == null) throw new IllegalArgumentException("Thiếu trường số nguyên: " + key);
         return value;
     }
 
-    private static Integer parseOptionalInt(String body, String key) {
-        if (body == null || body.isBlank()) return null;
-        Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(-?\\d+)(?!\\.)");
-        Matcher m = p.matcher(body);
-        if (!m.find()) return null;
-        try {
-            long parsed = Long.parseLong(m.group(1));
-            if (parsed < Integer.MIN_VALUE || parsed > Integer.MAX_VALUE) {
-                throw new IllegalArgumentException("Giá trị vượt giới hạn số nguyên");
-            }
-            return (int) parsed;
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException("Số không hợp lệ");
-        }
-    }
-
-    private static String parseOptionalString(String body, String key) {
-        if (body == null || body.isBlank()) return null;
-        Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
-        Matcher m = p.matcher(body);
-        if (!m.find()) return null;
-        String raw = m.group(1);
-        StringBuilder out = new StringBuilder(raw.length());
-        for (int i = 0; i < raw.length(); i++) {
-            char c = raw.charAt(i);
-            if (c == '\\' && i + 1 < raw.length()) {
-                char next = raw.charAt(++i);
-                switch (next) {
-                    case '"' -> out.append('"');
-                    case '\\' -> out.append('\\');
-                    case 'n' -> out.append('\n');
-                    case 'r' -> out.append('\r');
-                    case 't' -> out.append('\t');
-                    case 'u' -> {
-                        if (i + 4 < raw.length()) {
-                            out.append((char) Integer.parseInt(raw.substring(i + 1, i + 5), 16));
-                            i += 4;
-                        }
-                    }
-                    default -> out.append(next);
-                }
-            } else {
-                out.append(c);
+    private static String queryParam(HttpExchange ex, String key) {
+        String query = ex.getRequestURI().getRawQuery();
+        if (query == null || query.isBlank()) return null;
+        for (String pair : query.split("&")) {
+            int idx = pair.indexOf('=');
+            if (idx > 0 && pair.substring(0, idx).equals(key)) {
+                return URLDecoder.decode(pair.substring(idx + 1), StandardCharsets.UTF_8);
             }
         }
-        return out.toString();
+        return null;
     }
 
-    private boolean method(HttpExchange exchange, String expected) throws IOException {
-        addCorsHeaders(exchange);
-        if ("OPTIONS".equals(exchange.getRequestMethod())) {
-            exchange.sendResponseHeaders(204, -1);
-            exchange.close();
+    private boolean method(HttpExchange ex, String expected) throws IOException {
+        addCorsHeaders(ex);
+        if ("OPTIONS".equals(ex.getRequestMethod())) {
+            ex.sendResponseHeaders(204, -1);
+            ex.close();
             return false;
         }
-        if (expected.equals(exchange.getRequestMethod())) return true;
-        respond(exchange, 405, "{\"error\":\"Method not allowed\"}");
+        if (expected.equals(ex.getRequestMethod())) return true;
+        respondJson(ex, 405, Map.of("error", "Method not allowed"));
         return false;
     }
 
-    private void addCorsHeaders(HttpExchange exchange) {
-        String origin = exchange.getRequestHeaders().getFirst("Origin");
+    private void addCorsHeaders(HttpExchange ex) {
+        String origin = ex.getRequestHeaders().getFirst("Origin");
         String allowed = (origin != null && LOCAL_ORIGIN.matcher(origin).matches())
                 ? origin
                 : "http://localhost:5173";
-        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", allowed);
-        exchange.getResponseHeaders().set("Vary", "Origin");
-        exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-        exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type");
+        ex.getResponseHeaders().set("Access-Control-Allow-Origin", allowed);
+        ex.getResponseHeaders().set("Vary", "Origin");
+        ex.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        ex.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, X-Session-Token");
     }
 
-    private void error(HttpExchange exchange, Exception e) throws IOException {
-        respond(exchange, 400, "{\"error\":\"" + escape(e.getMessage()) + "\"}");
+    private void error(HttpExchange ex, int status, Exception e) throws IOException {
+        respondJson(ex, status, Map.of("error", e.getMessage() == null ? "Lỗi không xác định" : e.getMessage()));
     }
 
-    private void respond(HttpExchange exchange, int status, String body) throws IOException {
-        addCorsHeaders(exchange);
-        exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
-        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-        exchange.sendResponseHeaders(status, bytes.length);
-        try (var output = exchange.getResponseBody()) {
+    private void respondJson(HttpExchange ex, int status, Object payload) throws IOException {
+        addCorsHeaders(ex);
+        ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        byte[] bytes = GSON.toJson(payload).getBytes(StandardCharsets.UTF_8);
+        ex.sendResponseHeaders(status, bytes.length);
+        try (var output = ex.getResponseBody()) {
             output.write(bytes);
         }
-    }
-
-    private static String json(VirtualCardService.CardState s) {
-        return "{\"cardId\":\"" + s.cardId()
-                + "\",\"customerId\":\"" + s.customerId()
-                + "\",\"name\":\"" + escape(s.name())
-                + "\",\"tier\":" + s.tier()
-                + ",\"balance\":" + s.balance()
-                + ",\"points\":" + s.points()
-                + ",\"transaction\":" + s.transaction()
-                + ",\"limit\":" + s.limit()
-                + ",\"personalized\":" + s.personalized()
-                + ",\"pinLocked\":" + s.pinLocked()
-                + ",\"pinTriesRemaining\":" + s.pinTriesRemaining()
-                + ",\"demoPinHint\":\"" + escape(s.demoPinHint()) + "\"}";
-    }
-
-    private static String jsonServices(List<VirtualCardService.ServiceItem> items) {
-        StringBuilder sb = new StringBuilder("[");
-        for (int i = 0; i < items.size(); i++) {
-            VirtualCardService.ServiceItem item = items.get(i);
-            if (i > 0) sb.append(',');
-            sb.append("{\"id\":").append(item.id())
-                    .append(",\"name\":\"").append(escape(item.name()))
-                    .append("\",\"points\":").append(item.points()).append('}');
-        }
-        return sb.append(']').toString();
-    }
-
-    private static String jsonHistory(List<VirtualCardService.TxRecord> records) {
-        StringBuilder sb = new StringBuilder("[");
-        for (int i = 0; i < records.size(); i++) {
-            VirtualCardService.TxRecord r = records.get(i);
-            if (i > 0) sb.append(',');
-            sb.append("{\"id\":").append(r.id())
-                    .append(",\"time\":\"").append(escape(r.time()))
-                    .append("\",\"cardId\":\"").append(escape(r.cardId()))
-                    .append("\",\"type\":\"").append(escape(r.type()))
-                    .append("\",\"role\":\"").append(escape(r.role()))
-                    .append("\",\"ins\":\"").append(escape(r.ins()))
-                    .append("\",\"description\":\"").append(escape(r.description()))
-                    .append("\",\"amount\":").append(r.amount() == null ? "null" : r.amount())
-                    .append(",\"eligibleAmount\":").append(r.eligibleAmount() == null ? "null" : r.eligibleAmount())
-                    .append(",\"balanceBefore\":").append(r.balanceBefore())
-                    .append(",\"balanceAfter\":").append(r.balanceAfter())
-                    .append(",\"pointsBefore\":").append(r.pointsBefore())
-                    .append(",\"pointsAfter\":").append(r.pointsAfter())
-                    .append(",\"ok\":").append(r.ok())
-                    .append(",\"statusWord\":\"").append(escape(r.statusWord()))
-                    .append("\",\"durationMs\":").append(r.durationMs())
-                    .append(",\"apdus\":").append(jsonApdus(r.apdus()))
-                    .append('}');
-        }
-        return sb.append(']').toString();
-    }
-
-    private static String jsonApdus(List<VirtualCardService.ApduStep> steps) {
-        StringBuilder sb = new StringBuilder("[");
-        for (int i = 0; i < steps.size(); i++) {
-            VirtualCardService.ApduStep s = steps.get(i);
-            if (i > 0) sb.append(',');
-            sb.append("{\"ins\":\"").append(escape(s.ins()))
-                    .append("\",\"name\":\"").append(escape(s.name()))
-                    .append("\",\"txBytes\":").append(s.txBytes())
-                    .append(",\"rxBytes\":").append(s.rxBytes())
-                    .append(",\"sw\":\"").append(escape(s.sw()))
-                    .append("\",\"durationMs\":").append(s.durationMs()).append('}');
-        }
-        return sb.append(']').toString();
-    }
-
-    private static String escape(String value) {
-        if (value == null) return "error";
-        StringBuilder sb = new StringBuilder(value.length());
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            switch (c) {
-                case '\\' -> sb.append("\\\\");
-                case '"' -> sb.append("\\\"");
-                case '\n' -> sb.append("\\n");
-                case '\r' -> sb.append("\\r");
-                case '\t' -> sb.append("\\t");
-                default -> {
-                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
-                    else sb.append(c);
-                }
-            }
-        }
-        return sb.toString();
     }
 }

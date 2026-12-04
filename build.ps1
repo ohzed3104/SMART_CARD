@@ -22,7 +22,8 @@ if ($useMaven -and (Test-Path (Join-Path $PSScriptRoot 'pom.xml'))) {
     if (-not $mvn) { throw 'Không tìm thấy Maven. Mở terminal mới, cài Maven 3.9+, hoặc dùng -Maven:$false.' }
     Push-Location $PSScriptRoot
     try {
-        & $mvn.FullName $(if ($Test) { 'test' } else { 'package' })
+        $mvnExe = if ($mvn.Source) { $mvn.Source } else { $mvn.FullName }
+        & $mvnExe $(if ($Test) { 'test' } else { 'package' })
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
     finally { Pop-Location }
