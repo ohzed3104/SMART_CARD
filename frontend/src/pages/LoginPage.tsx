@@ -1,30 +1,17 @@
-import { useEffect, useState } from 'react';
-import { CreditCard, KeyRound, ShieldCheck, UserCheck } from 'lucide-react';
+import { useState } from 'react';
+import { KeyRound, Scissors } from 'lucide-react';
 import { api } from '../api';
-import { DemoAccount, SessionInfo } from '../types';
+import { SessionInfo } from '../types';
 
 type Props = {
   onLogin: (session: SessionInfo) => void;
 };
 
 export function LoginPage({ onLogin }: Props) {
-  const [accounts, setAccounts] = useState<DemoAccount[]>([]);
-  const [username, setUsername] = useState('staff01');
-  const [password, setPassword] = useState('1234');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    api<{ accounts: DemoAccount[] }>('/api/auth/accounts')
-      .then((res) => setAccounts(res.accounts || []))
-      .catch(() => {
-        setAccounts([
-          { username: 'staff01', fullName: 'Thu ngân Lan (Quầy 1)', role: 'STAFF', demoPassword: '1234' },
-          { username: 'staff02', fullName: 'Thu ngân Minh (Quầy 2)', role: 'STAFF', demoPassword: '1234' },
-          { username: 'admin', fullName: 'Quản trị viên Salon', role: 'ADMIN', demoPassword: 'admin123' },
-        ]);
-      });
-  }, []);
 
   const submitLogin = async (u: string, p: string) => {
     setLoading(true);
@@ -33,7 +20,7 @@ export function LoginPage({ onLogin }: Props) {
       const session = await api<SessionInfo>('/api/auth/login', 'POST', { username: u, password: p });
       onLogin(session);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Đăng nhập thất bại');
+      setError(e instanceof Error ? e.message : 'Đăng nhập không thành công');
     } finally {
       setLoading(false);
     }
@@ -43,61 +30,41 @@ export function LoginPage({ onLogin }: Props) {
     <div className="login-shell">
       <div className="login-card">
         <div className="login-hero">
-          <div className="brand" style={{ padding: 0 }}>
-            <div className="logo">
-              <CreditCard size={20} />
+          <div>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+              <div
+                style={{
+                  width: 40,
+                  height: 40,
+                  borderRadius: 12,
+                  background: 'rgba(255,255,255,0.22)',
+                  display: 'grid',
+                  placeItems: 'center',
+                }}
+              >
+                <Scissors size={20} />
+              </div>
+              <span style={{ fontWeight: 600, letterSpacing: '0.04em' }}>ROSÉ HAIR SALON</span>
             </div>
-            <div>
-              <b>Salon Smart Card</b>
-              <small>Java Card Virtual Ecosystem</small>
-            </div>
+            <h1>Chăm sóc mái tóc, nâng niu từng trải nghiệm</h1>
+            <p>
+              Hệ thống quản lý thẻ thành viên trả trước, thanh toán dịch vụ, tích điểm đổi quà và đặt lịch chăm sóc
+              tóc dành cho đội ngũ thu ngân và quản lý Salon.
+            </p>
           </div>
-          <h1>Hệ thống thẻ thành viên trả trước chạy trên SalonApplet thật</h1>
-          <p>
-            Tách biệt hoàn toàn không gian <strong>Nhân viên Quầy POS</strong> (nạp tiền có mã xác nhận chống nhầm lẫn,
-            thanh toán tích điểm, quẹt thẻ NFC) và <strong>Quản trị viên Admin</strong> (phát hành/cấp lại đa thẻ,
-            upload ảnh hồ sơ, mở khóa PIN, đối soát thu tiền theo từng nhân viên).
-          </p>
-          <div className="login-badges">
-            <span className="tag ok">jCardSim SalonApplet</span>
-            <span className="tag role">AES-128 CBC + CMAC</span>
-            <span className="tag purple">RBAC STAFF / ADMIN</span>
-            <span className="tag amber">Anti-Mistake Top-Up</span>
+          <div className="login-hero-foot">
+            Rosé Hair Salon · Hệ thống nội bộ dành cho Thu ngân &amp; Quản trị viên
           </div>
         </div>
 
         <div className="login-form-col">
           <div>
-            <span className="eyebrow">CHỌN PHÂN HỆ DEMO NHANH</span>
-            <h2 style={{ color: '#fff', marginTop: 4, fontSize: 20 }}>Đăng nhập hệ thống</h2>
-          </div>
-
-          <div className="quick-accounts">
-            {accounts.map((acc) => (
-              <button
-                key={acc.username}
-                type="button"
-                className="account-pill"
-                disabled={loading}
-                onClick={() => void submitLogin(acc.username, acc.demoPassword)}
-              >
-                <div>
-                  <b>{acc.fullName}</b>
-                  <small className="mono">
-                    {acc.username} / {acc.demoPassword}
-                  </small>
-                </div>
-                <span className={`tag ${acc.role === 'ADMIN' ? 'purple' : 'ok'}`}>
-                  {acc.role === 'ADMIN' ? <ShieldCheck size={12} /> : <UserCheck size={12} />}
-                  {acc.role}
-                </span>
-              </button>
-            ))}
+            <h2>Đăng nhập hệ thống</h2>
+            <p className="login-sub">Nhập tài khoản nhân viên hoặc quản trị viên để bắt đầu ca làm việc.</p>
           </div>
 
           <form
             className="form-grid"
-            style={{ borderTop: '1px solid #22334f', paddingTop: 14 }}
             onSubmit={(e) => {
               e.preventDefault();
               void submitLogin(username, password);
@@ -107,9 +74,11 @@ export function LoginPage({ onLogin }: Props) {
               <label htmlFor="login-user">Tên đăng nhập</label>
               <input
                 id="login-user"
+                placeholder="VD: staff01 hoặc admin"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 autoComplete="username"
+                required
               />
             </div>
             <div className="field">
@@ -117,16 +86,48 @@ export function LoginPage({ onLogin }: Props) {
               <input
                 id="login-pass"
                 type="password"
+                placeholder="Nhập mật khẩu"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 autoComplete="current-password"
+                required
               />
             </div>
             {error && <div className="inline-err">{error}</div>}
             <button type="submit" className="btn btn-primary" disabled={loading}>
-              <KeyRound size={15} /> {loading ? 'Đang xác thực…' : 'Đăng nhập'}
+              <KeyRound size={15} /> {loading ? 'Đang đăng nhập…' : 'Đăng nhập'}
             </button>
           </form>
+
+          <div className="quick-switch">
+            <span className="quick-switch-label">Đăng nhập nhanh tài khoản nội bộ:</span>
+            <div className="quick-row">
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={loading}
+                onClick={() => void submitLogin('staff01', '1234')}
+              >
+                Thu ngân Lan
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={loading}
+                onClick={() => void submitLogin('staff02', '1234')}
+              >
+                Thu ngân Minh
+              </button>
+              <button
+                type="button"
+                className="btn btn-soft btn-sm"
+                disabled={loading}
+                onClick={() => void submitLogin('admin', 'admin123')}
+              >
+                Chủ Salon (Admin)
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </div>

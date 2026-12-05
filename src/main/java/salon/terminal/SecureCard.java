@@ -37,8 +37,12 @@ final class SecureCard {
     private boolean open;
 
     SecureCard(Transport transport) throws Exception {
+        this(transport, AID);
+    }
+
+    SecureCard(Transport transport, byte[] aid) throws Exception {
         this.transport = transport;
-        byte[] selected = outer(transport.send(new CommandAPDU(0, 0xA4, 4, 0, AID, 256)));
+        byte[] selected = outer(transport.send(new CommandAPDU(0, 0xA4, 4, 0, aid, 256)));
         if (selected.length != 19 || selected[0] != 1) throw new IOException("Phản hồi SELECT không hợp lệ");
         cardId = Arrays.copyOfRange(selected, 2, 18);
         version = selected[18] & 255;

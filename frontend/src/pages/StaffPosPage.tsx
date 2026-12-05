@@ -1,12 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import {
+  CalendarClock,
   CheckCircle2,
-  Fingerprint,
   Gift,
   KeyRound,
   Minus,
   Plus,
-  ShieldCheck,
+  Receipt,
+  Sparkles,
   Volume2,
   VolumeX,
   Wallet,
@@ -17,26 +18,29 @@ import { MetricCard } from '../components/MetricCard';
 import { PinPad } from '../components/PinPad';
 import { VirtualCard } from '../components/VirtualCard';
 import {
+  BookingRecord,
   CardState,
   money,
   moneyToVietnamese,
   SalonMenuItem,
   ServiceItem,
+  StaffTab,
   tierLabel,
   TopupChallenge,
   TxRecord,
 } from '../types';
 
-type OpTab = 'topup' | 'debit' | 'redeem' | 'pin';
+type OpTab = 'debit' | 'topup' | 'redeem' | 'pin';
 
 type Props = {
+  activeTab: StaffTab;
   card: CardState | null;
   cards: CardState[];
   services: ServiceItem[];
   posMenu: SalonMenuItem[];
-  transactions: TxRecord[];
+  bookings: BookingRecord[];
+  shiftTransactions: TxRecord[];
   tapping: boolean;
-  submitting: boolean;
   soundOn: boolean;
   photoVersion: number;
   onToggleSound: () => void;
@@ -44,17 +48,17 @@ type Props = {
   onTap: () => void;
   onRefresh: () => Promise<void>;
   onToast: (tone: 'ok' | 'err' | 'info', msg: string) => void;
-  onOpenLog: (id: number) => void;
 };
 
 export function StaffPosPage({
+  activeTab,
   card,
   cards,
   services,
   posMenu,
-  transactions,
+  bookings,
+  shiftTransactions,
   tapping,
-  submitting,
   soundOn,
   photoVersion,
   onToggleSound,
@@ -62,35 +66,37 @@ export function StaffPosPage({
   onTap,
   onRefresh,
   onToast,
-  onOpenLog,
 }: Props) {
-  const [opTab, setOpTab] = useState<OpTab>('topup');
+  const [opTab, setOpTab] = useState<OpTab>('debit');
   const [busy, setBusy] = useState(false);
 
-  // Anti-mistake Top-up states
-  const [topupAmount, setTopupAmount] = useState('100000');
-  const [paymentMethod, setPaymentMethod] = useState<'CASH' | 'TRANSFER'>('CASH');
-  const [topupNote, setTopupNote] = useState('');
-  const [challenge, setChallenge] = useState<TopupChallenge | null>(null);
-  const [confirmInput, setConfirmInput] = useState('');
-
-  // POS Debit states
+  // Checkout states
   const [selectedMenuIds, setSelectedMenuIds] = useState<number[]>([1]);
+  const [activeBookingId, setActiveBookingId] = useState<string | null>(null);
   const [customDebitMode, setCustomDebitMode] = useState(false);
   const [debitInput, setDebitInput] = useState('120000');
   const [eligibleInput, setEligibleInput] = useState('120000');
   const [debitNote, setDebitNote] = useState('');
 
-  // Manual PIN pad toggle
-  const [manualPinMode, setManualPinMode] = useState(false);
+  // Top-up states (2-step anti-mistake)
+  const [topupAmount, setTopupAmount] = useState('200000');
+  const [paymentMethod, setPaymentMethod] = useState<'CASH' | 'TRANSFER'>('CASH');
+  const [topupNote, setTopupNote] = useState('');
+  const [challenge, setChallenge] = useState<TopupChallenge | null>(null);
+  const [confirmInput, setConfirmInput] = useState('');
+
+  // Customer PIN Pad
+  const [usePinPad, setUsePinPad] = useState(false);
   const [pinPadValue, setPinPadValue] = useState('');
 
-  // Change PIN states
+  // Change PIN
   const [oldPin, setOldPin] = useState('');
   const [newPin, setNewPin] = useState('');
   const [formErr, setFormErr] = useState('');
 
-  const isDisabled = submitting || busy || !card || card.pinLocked || card.revoked;
+  const activeBookings = useMemo(() => bookings.filter((b) => b.status === 'CONFIRMED'), [bookings]);
+  const isCardBlocked = !card || card.pinLocked || card.revoked || card.reportedLost;
+  const isDisabled = busy || isCardBlocked;
 
   const menuTotals = useMemo(() => {
     const picked = posMenu.filter((m) => selectedMenuIds.includes(m.id));
@@ -111,16 +117,62 @@ export function StaffPosPage({
       : 0
     : menuTotals.eligible;
 
-  const activePinParam = (): string | undefined => {
-    if (!manualPinMode) return undefined;
+  const readPinParam = (): string | undefined => {
+    if (!usePinPad) return undefined;
     if (!/^\d{6}$/.test(pinPadValue)) {
-      setFormErr('Vui lòng nhập đủ 6 chữ số PIN trên bàn phím ảo.');
+      setFormErr('Khách hàng vui lòng nhập đủ 6 chữ số PIN trên bàn phím.');
       return '__INVALID__';
     }
     return pinPadValue;
   };
 
-  const handleRequestChallenge = async (e: React.FormEvent) => {
+  const applyBookingToPos = (b: BookingRecord) => {
+    onSelectCard(b.cardId);
+    setSelectedMenuIds(b.services.map((s) => s.id));
+    setCustomDebitMode(false);
+    setActiveBookingId(b.id);
+    setOpTab('debit');
+    setFormErr('');
+    onToast('info', `Đã nạp lịch hẹn của ${b.customerName} (${money.format(b.totalAmount)} ₫) vào hóa đơn.`);
+  };
+
+  const handleDebit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!card) return;
+    setFormErr('');
+    if (effectiveDebit < 1) {
+      setFormErr('Vui lòng chọn ít nhất 1 dịch vụ cần thanh toán.');
+      return;
+    }
+    const pin = readPinParam();
+    if (pin === '__INVALID__') return;
+    setBusy(true);
+    try {
+      const note = customDebitMode ? debitNote.trim() : menuTotals.note;
+      const next = await api<CardState>('/api/card/debit', 'POST', {
+        cardId: card.cardId,
+        amount: effectiveDebit,
+        eligibleAmount: effectiveEligible,
+        note,
+        pin,
+        bookingId: activeBookingId,
+      });
+      onToast(
+        'ok',
+        `Thanh toán ${money.format(effectiveDebit)} ₫ thành công. Số dư còn ${money.format(next.balance)} ₫ (${next.points} điểm).`
+      );
+      setPinPadValue('');
+      setActiveBookingId(null);
+      await onRefresh();
+    } catch (err) {
+      onToast('err', err instanceof Error ? err.message : 'Thanh toán không thành công');
+      await onRefresh().catch(() => {});
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateChallenge = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!card) return;
     setFormErr('');
@@ -129,10 +181,6 @@ export function StaffPosPage({
       return;
     }
     const amt = Number(topupAmount.trim());
-    if (amt < 1 || amt > card.limit) {
-      setFormErr(`Số tiền nạp phải từ 1 đến ${money.format(card.limit)} ₫.`);
-      return;
-    }
     setBusy(true);
     try {
       const ch = await api<TopupChallenge>('/api/staff/topup/challenge', 'POST', {
@@ -143,9 +191,8 @@ export function StaffPosPage({
       });
       setChallenge(ch);
       setConfirmInput('');
-      onToast('info', `Đã tạo phiếu xác nhận ${ch.code}. Nhập lại mã để ký lệnh nạp tiền.`);
     } catch (err) {
-      onToast('err', err instanceof Error ? err.message : 'Không thể tạo mã xác nhận');
+      onToast('err', err instanceof Error ? err.message : 'Không thể tạo phiếu nạp tiền');
     } finally {
       setBusy(false);
     }
@@ -155,7 +202,7 @@ export function StaffPosPage({
     e.preventDefault();
     if (!card || !challenge) return;
     setFormErr('');
-    const pin = activePinParam();
+    const pin = readPinParam();
     if (pin === '__INVALID__') return;
     setBusy(true);
     try {
@@ -168,7 +215,7 @@ export function StaffPosPage({
       });
       onToast(
         'ok',
-        `Nạp thành công ${money.format(challenge.amount)} ₫ (Mã ${challenge.code}) · Số dư mới: ${money.format(next.balance)} ₫`
+        `Đã nạp ${money.format(challenge.amount)} ₫ cho ${challenge.customerName} (Phiếu ${challenge.code}). Số dư mới: ${money.format(next.balance)} ₫.`
       );
       setChallenge(null);
       setConfirmInput('');
@@ -176,41 +223,7 @@ export function StaffPosPage({
       setPinPadValue('');
       await onRefresh();
     } catch (err) {
-      setFormErr(err instanceof Error ? err.message : 'Xác nhận nạp tiền thất bại');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleDebit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!card) return;
-    setFormErr('');
-    if (effectiveDebit < 1) {
-      setFormErr('Vui lòng chọn ít nhất 1 dịch vụ hoặc nhập số tiền > 0.');
-      return;
-    }
-    const pin = activePinParam();
-    if (pin === '__INVALID__') return;
-    setBusy(true);
-    try {
-      const note = customDebitMode ? debitNote.trim() : menuTotals.note;
-      const next = await api<CardState>('/api/card/debit', 'POST', {
-        cardId: card.cardId,
-        amount: effectiveDebit,
-        eligibleAmount: effectiveEligible,
-        note,
-        pin,
-      });
-      onToast(
-        'ok',
-        `Thanh toán ${money.format(effectiveDebit)} ₫ thành công · Còn ${money.format(next.balance)} ₫ (${next.points} điểm)`
-      );
-      setPinPadValue('');
-      await onRefresh();
-    } catch (err) {
-      onToast('err', err instanceof Error ? err.message : 'Thanh toán thất bại');
-      await onRefresh().catch(() => {});
+      setFormErr(err instanceof Error ? err.message : 'Mã xác nhận chưa chính xác');
     } finally {
       setBusy(false);
     }
@@ -219,7 +232,7 @@ export function StaffPosPage({
   const handleRedeem = async (service: ServiceItem) => {
     if (!card) return;
     setFormErr('');
-    const pin = activePinParam();
+    const pin = readPinParam();
     if (pin === '__INVALID__') return;
     setBusy(true);
     try {
@@ -228,33 +241,11 @@ export function StaffPosPage({
         serviceId: service.id,
         pin,
       });
-      onToast('ok', `Đã đổi "${service.name}" (-${service.points} điểm) · Còn ${next.points} điểm`);
+      onToast('ok', `Đã đổi quà "${service.name}" (-${service.points} điểm). Còn lại ${next.points} điểm.`);
       setPinPadValue('');
       await onRefresh();
     } catch (err) {
-      onToast('err', err instanceof Error ? err.message : 'Đổi điểm thất bại');
-      await onRefresh().catch(() => {});
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleVerifyPin = async () => {
-    if (!card) return;
-    if (!/^\d{6}$/.test(pinPadValue)) {
-      setFormErr('Nhập đủ 6 số trên PIN Pad để kiểm tra.');
-      return;
-    }
-    setFormErr('');
-    setBusy(true);
-    try {
-      await api<CardState>('/api/card/verify-pin', 'POST', { cardId: card.cardId, pin: pinPadValue });
-      onToast('ok', 'Xác thực PIN thành công (SW 9000)!');
-      setPinPadValue('');
-      await onRefresh();
-    } catch (err) {
-      onToast('err', err instanceof Error ? err.message : 'Sai mã PIN');
-      setPinPadValue('');
+      onToast('err', err instanceof Error ? err.message : 'Đổi điểm không thành công');
       await onRefresh().catch(() => {});
     } finally {
       setBusy(false);
@@ -266,7 +257,7 @@ export function StaffPosPage({
     if (!card) return;
     setFormErr('');
     if (!/^\d{6}$/.test(oldPin.trim()) || !/^\d{6}$/.test(newPin.trim())) {
-      setFormErr('PIN cũ và PIN mới phải gồm đúng 6 chữ số.');
+      setFormErr('Mã PIN hiện tại và mã PIN mới phải gồm đúng 6 chữ số.');
       return;
     }
     setBusy(true);
@@ -276,553 +267,591 @@ export function StaffPosPage({
         currentPin: oldPin.trim(),
         newPin: newPin.trim(),
       });
-      onToast('ok', `Đổi PIN thành công (${newPin.trim()})!`);
+      onToast('ok', 'Đã cập nhật mã PIN mới cho thẻ khách hàng.');
       setOldPin('');
       setNewPin('');
       await onRefresh();
     } catch (err) {
-      onToast('err', err instanceof Error ? err.message : 'Đổi PIN thất bại');
+      onToast('err', err instanceof Error ? err.message : 'Không thể đổi mã PIN');
       await onRefresh().catch(() => {});
     } finally {
       setBusy(false);
     }
   };
 
+  /* ==================== TAB 2: LỊCH SỬ CA LÀM VIỆC ==================== */
+  if (activeTab === 'shift') {
+    const shiftTopup = shiftTransactions
+      .filter((t) => t.ok && t.type === 'CREDIT')
+      .reduce((s, t) => s + (t.amount ?? 0), 0);
+    const shiftDebit = shiftTransactions
+      .filter((t) => t.ok && t.type === 'DEBIT')
+      .reduce((s, t) => s + (t.amount ?? 0), 0);
+
+    return (
+      <div className="stack">
+        <section className="metrics-3">
+          <MetricCard
+            label="Số giao dịch trong ca"
+            value={String(shiftTransactions.length)}
+            icon={<Receipt size={18} />}
+            tone="purple"
+          />
+          <MetricCard
+            label="Tổng tiền đã thu nạp"
+            value={`${money.format(shiftTopup)} ₫`}
+            icon={<Plus size={18} />}
+            tone="green"
+          />
+          <MetricCard
+            label="Tổng thanh toán hóa đơn"
+            value={`${money.format(shiftDebit)} ₫`}
+            icon={<Wallet size={18} />}
+            tone="blue"
+          />
+        </section>
+
+        <section className="panel">
+          <div className="panel-head">
+            <div>
+              <h3>Lịch sử giao dịch ca làm việc của tôi</h3>
+              <p className="panel-sub">Chỉ hiển thị các hóa đơn và phiếu nạp do bạn thực hiện trong ca này.</p>
+            </div>
+          </div>
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Thời gian</th>
+                  <th>Khách hàng</th>
+                  <th>Nghiệp vụ</th>
+                  <th>Mã phiếu</th>
+                  <th>Số tiền</th>
+                  <th>Trạng thái</th>
+                </tr>
+              </thead>
+              <tbody>
+                {shiftTransactions.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="empty-cell">
+                      Chưa có giao dịch nào trong ca làm việc của bạn.
+                    </td>
+                  </tr>
+                ) : (
+                  shiftTransactions.map((t) => (
+                    <tr key={t.id}>
+                      <td className="mono">{t.time}</td>
+                      <td>
+                        <b>{t.customerName}</b>
+                      </td>
+                      <td>{t.description}</td>
+                      <td className="mono">{t.receiptCode || '—'}</td>
+                      <td className="mono" style={{ fontWeight: 600 }}>
+                        {t.amount !== null ? `${money.format(t.amount)} ₫` : '—'}
+                      </td>
+                      <td>
+                        <span className={`tag ${t.ok ? 'ok' : 'bad'}`}>
+                          {t.ok ? 'Thành công' : 'Không thành công'}
+                        </span>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    );
+  }
+
+  /* ==================== TAB 1: QUẦY THU NGÂN ==================== */
   return (
     <div className="stack">
-      {/* Virtual Card Deck Selector */}
-      <section className="panel" style={{ padding: '14px 16px' }}>
+      {/* Chọn thẻ khách hàng đang tại quầy */}
+      <section className="panel" style={{ padding: '14px 18px' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-          <span className="eyebrow">KHAY THẺ ẢO ({cards.length} THẺ) — CHỌN THẺ KHÁCH ĐANG CẦM</span>
+          <span style={{ fontSize: 13, fontWeight: 600, color: '#6b5869' }}>
+            Chọn thẻ khách hàng tại quầy ({cards.filter((c) => !c.revoked).length} thẻ đang hoạt động)
+          </span>
           <button type="button" className="btn btn-ghost btn-sm" onClick={onToggleSound}>
             {soundOn ? <Volume2 size={14} /> : <VolumeX size={14} />}
-            {soundOn ? 'Âm thanh NFC: Bật' : 'Âm thanh NFC: Tắt'}
+            {soundOn ? 'Âm thanh: Bật' : 'Âm thanh: Tắt'}
           </button>
         </div>
         <div className="card-deck">
-          {cards.map((c) => (
-            <button
-              key={c.cardId}
-              type="button"
-              className={`deck-chip ${card?.cardId === c.cardId ? 'active' : ''} ${c.revoked ? 'revoked' : ''}`}
-              onClick={() => {
-                setChallenge(null);
-                onSelectCard(c.cardId);
-              }}
-            >
-              <span className={`dot ${c.revoked || c.pinLocked ? 'bad' : ''}`} />
-              <span>{c.name}</span>
-              <span className="mono" style={{ opacity: 0.75 }}>
-                {money.format(c.balance)}₫
-              </span>
-            </button>
-          ))}
+          {cards
+            .filter((c) => !c.revoked)
+            .map((c) => (
+              <button
+                key={c.cardId}
+                type="button"
+                className={`deck-chip ${card?.cardId === c.cardId ? 'active' : ''}`}
+                onClick={() => {
+                  setChallenge(null);
+                  setActiveBookingId(null);
+                  onSelectCard(c.cardId);
+                }}
+              >
+                <span className={`dot ${c.pinLocked || c.reportedLost ? 'bad' : ''}`} />
+                <span>{c.name}</span>
+                <span className="mono" style={{ opacity: 0.78 }}>
+                  {money.format(c.balance)}₫
+                </span>
+              </button>
+            ))}
         </div>
       </section>
 
+      {/* Lịch hẹn khách đặt từ App Android */}
+      {activeBookings.length > 0 && (
+        <section className="panel" style={{ padding: '16px 18px' }}>
+          <div className="panel-head" style={{ marginBottom: 12 }}>
+            <div>
+              <h3 style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <CalendarClock size={17} color="#d6336c" /> Khách đã đặt lịch ({activeBookings.length})
+              </h3>
+              <p className="panel-sub">Chọn lịch hẹn để tự động điền dịch vụ vào hóa đơn thanh toán.</p>
+            </div>
+          </div>
+          <div className="form-grid" style={{ gap: 10 }}>
+            {activeBookings.map((b) => (
+              <div key={b.id} className="booking-card">
+                <div>
+                  <b>{b.customerName}</b> · <span className="tag rose">{b.appointmentTime}</span>{' '}
+                  <span className="tag blue">{b.stylist}</span>
+                  <div style={{ fontSize: 12.5, color: '#6b5869', marginTop: 4 }}>
+                    {b.services.map((s) => s.name).join(', ')} — <strong>{money.format(b.totalAmount)} ₫</strong>
+                  </div>
+                </div>
+                <button type="button" className="btn btn-soft btn-sm" onClick={() => applyBookingToPos(b)}>
+                  Thanh toán lịch hẹn
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       <div className="pos-grid">
-        {/* LEFT: NFC Reader Stage + KPIs + PIN Pad */}
+        {/* CỘT TRÁI: Thẻ thành viên + Thông số + Bàn phím PIN */}
         <div className="stack">
           <section className="card-stage">
             <VirtualCard card={card} tapping={tapping} photoVersion={photoVersion} onTap={onTap} />
-
             <div className="reader-pad">
-              <div className="reader-led">
-                <span
-                  className={`dot ${
-                    !card ? 'warn' : card.revoked || card.pinLocked ? 'bad' : tapping ? 'warn' : ''
-                  }`}
-                />
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span className={`dot ${!card ? 'warn' : isCardBlocked ? 'bad' : ''}`} />
                 <span>
                   {tapping
-                    ? 'Đang đọc sóng NFC…'
+                    ? 'Đang đọc thẻ…'
                     : !card
                       ? 'Chưa đặt thẻ'
-                      : card.revoked
-                        ? 'Thẻ đã bị thu hồi'
+                      : card.reportedLost
+                        ? 'Thẻ đang bị báo mất'
                         : card.pinLocked
-                          ? 'Thẻ bị khóa PIN (0/3)'
-                          : `${tierLabel(card.tier)} · PIN ${card.pinTriesRemaining}/3`}
+                          ? 'Thẻ đang bị khóa PIN'
+                          : `${tierLabel(card.tier)} · Sẵn sàng`}
                 </span>
               </div>
               <button type="button" className="btn btn-primary btn-sm" onClick={onTap}>
-                <Wifi size={14} /> Quẹt thẻ NFC
+                <Wifi size={14} /> Quẹt thẻ
               </button>
             </div>
           </section>
 
           <section className="metrics-3">
             <MetricCard
-              label="Số dư"
+              label="Số dư thẻ"
               value={`${money.format(card?.balance ?? 0)} ₫`}
               icon={<Wallet size={17} />}
               tone="green"
             />
             <MetricCard
               label="Điểm thưởng"
-              value={`${money.format(card?.points ?? 0)} đ`}
-              icon={<Gift size={17} />}
+              value={`${money.format(card?.points ?? 0)} điểm`}
+              icon={<Sparkles size={17} />}
               tone="purple"
             />
             <MetricCard
-              label="Mã GD cuối"
-              value={`#${card?.transaction ?? 0}`}
-              icon={<Fingerprint size={17} />}
-              tone="blue"
+              label="Hạng thẻ"
+              value={card ? tierLabel(card.tier).replace('Hạng ', '') : '—'}
+              icon={<Gift size={17} />}
+              tone="amber"
             />
           </section>
 
-          <section className="panel">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={manualPinMode}
-                  onChange={(e) => {
-                    setManualPinMode(e.target.checked);
-                    setPinPadValue('');
-                    setFormErr('');
-                  }}
-                />
-                <strong>Bật PIN Pad nhập tay</strong>
-              </label>
-              <span className="mono" style={{ fontSize: 12, color: '#94a3b8' }}>
-                PIN demo: {card?.demoPinHint || '654321'}
-              </span>
-            </div>
-            {manualPinMode ? (
-              <PinPad value={pinPadValue} onChange={setPinPadValue} disabled={isDisabled} />
-            ) : (
-              <p style={{ fontSize: 12.5, color: '#94a3b8' }}>
-                Đang dùng chế độ tự động điền PIN demo khi giao dịch. Bật ô trên nếu muốn cho khách bấm bàn phím số
-                (hoặc test nhập sai 3 lần để khóa thẻ).
-              </p>
+          <section className="panel" style={{ padding: '16px 18px' }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13.5, fontWeight: 600, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={usePinPad}
+                onChange={(e) => {
+                  setUsePinPad(e.target.checked);
+                  setPinPadValue('');
+                  setFormErr('');
+                }}
+              />
+              Yêu cầu khách nhập PIN trên bàn phím
+            </label>
+            {usePinPad && (
+              <div style={{ marginTop: 12 }}>
+                <PinPad value={pinPadValue} onChange={setPinPadValue} disabled={isDisabled} />
+              </div>
             )}
           </section>
         </div>
 
-        {/* RIGHT: Staff Operations */}
-        <div className="stack">
-          <section className="panel">
-            <div className="panel-head">
-              <div>
-                <span className="eyebrow">STAFF POS · ROLE TERMINAL (0x01)</span>
-                <h3>Thao tác thu ngân</h3>
-              </div>
-              <span className="tag role">
-                <ShieldCheck size={13} /> AES-128 CBC + CMAC
-              </span>
+        {/* CỘT PHẢI: Nghiệp vụ quầy */}
+        <section className="panel">
+          <div className="panel-head">
+            <div>
+              <h3>Nghiệp vụ tại quầy</h3>
+              <p className="panel-sub">
+                {activeBookingId
+                  ? `Đang xử lý hóa đơn cho lịch hẹn ${activeBookingId}`
+                  : 'Chọn nghiệp vụ cần thực hiện cho khách hàng.'}
+              </p>
             </div>
+          </div>
 
-            <div className="op-tabs">
-              <button
-                type="button"
-                className={`op-tab green ${opTab === 'topup' ? 'active' : ''}`}
-                onClick={() => {
-                  setOpTab('topup');
-                  setFormErr('');
-                }}
-              >
-                <Plus size={15} /> Nạp tiền
-              </button>
-              <button
-                type="button"
-                className={`op-tab blue ${opTab === 'debit' ? 'active' : ''}`}
-                onClick={() => {
-                  setOpTab('debit');
-                  setFormErr('');
-                }}
-              >
-                <Minus size={15} /> Thanh toán
-              </button>
-              <button
-                type="button"
-                className={`op-tab purple ${opTab === 'redeem' ? 'active' : ''}`}
-                onClick={() => {
-                  setOpTab('redeem');
-                  setFormErr('');
-                }}
-              >
-                <Gift size={15} /> Đổi điểm
-              </button>
-              <button
-                type="button"
-                className={`op-tab amber ${opTab === 'pin' ? 'active' : ''}`}
-                onClick={() => {
-                  setOpTab('pin');
-                  setFormErr('');
-                }}
-              >
-                <KeyRound size={15} /> Mã PIN
-              </button>
-            </div>
+          <div className="op-tabs">
+            <button
+              type="button"
+              className={`op-tab ${opTab === 'debit' ? 'active' : ''}`}
+              onClick={() => {
+                setOpTab('debit');
+                setFormErr('');
+              }}
+            >
+              <Minus size={15} /> Thanh toán
+            </button>
+            <button
+              type="button"
+              className={`op-tab ${opTab === 'topup' ? 'active' : ''}`}
+              onClick={() => {
+                setOpTab('topup');
+                setFormErr('');
+              }}
+            >
+              <Plus size={15} /> Nạp tiền
+            </button>
+            <button
+              type="button"
+              className={`op-tab ${opTab === 'redeem' ? 'active' : ''}`}
+              onClick={() => {
+                setOpTab('redeem');
+                setFormErr('');
+              }}
+            >
+              <Gift size={15} /> Đổi điểm
+            </button>
+            <button
+              type="button"
+              className={`op-tab ${opTab === 'pin' ? 'active' : ''}`}
+              onClick={() => {
+                setOpTab('pin');
+                setFormErr('');
+              }}
+            >
+              <KeyRound size={15} /> Đổi PIN
+            </button>
+          </div>
 
-            {/* TAB 1: ANTI-MISTAKE TOP-UP */}
-            {opTab === 'topup' && (
-              <div className="form-grid">
-                {!challenge ? (
-                  <form className="form-grid" onSubmit={(e) => void handleRequestChallenge(e)}>
-                    <div className="field">
-                      <label htmlFor="topup-amt">
-                        <span>Số tiền khách nộp (VND)</span>
-                        <span className="mono">Hạn mức: {money.format(card?.limit ?? 1_000_000)} ₫</span>
-                      </label>
-                      <input
-                        id="topup-amt"
-                        inputMode="numeric"
-                        value={topupAmount}
-                        onChange={(e) => {
-                          setTopupAmount(e.target.value);
-                          setFormErr('');
-                        }}
-                      />
-                    </div>
-                    <div className="presets">
-                      {[50000, 100000, 200000, 300000, 500000].map((v) => (
-                        <button
-                          key={v}
-                          type="button"
-                          className="preset-btn"
-                          onClick={() => {
-                            setTopupAmount(String(v));
-                            setFormErr('');
-                          }}
-                        >
-                          +{money.format(v)} ₫
-                        </button>
-                      ))}
-                    </div>
-                    <div className="two-col" style={{ gap: 12 }}>
-                      <div className="field">
-                        <label htmlFor="topup-method">Phương thức thu tiền</label>
-                        <select
-                          id="topup-method"
-                          value={paymentMethod}
-                          onChange={(e) => setPaymentMethod(e.target.value as 'CASH' | 'TRANSFER')}
-                        >
-                          <option value="CASH">Tiền mặt tại quầy</option>
-                          <option value="TRANSFER">Chuyển khoản QR</option>
-                        </select>
-                      </div>
-                      <div className="field">
-                        <label htmlFor="topup-note">Ghi chú phiếu thu (tùy chọn)</label>
-                        <input
-                          id="topup-note"
-                          placeholder="VD: Khách nạp gói tháng"
-                          value={topupNote}
-                          onChange={(e) => setTopupNote(e.target.value)}
-                        />
-                      </div>
-                    </div>
-                    {/^\d+$/.test(topupAmount.trim()) && Number(topupAmount.trim()) > 0 && (
-                      <div className="preview-box">
-                        <span>Bằng chữ: {moneyToVietnamese(Number(topupAmount.trim()))}</span>
-                        <strong>
-                          Sau nạp: {money.format((card?.balance ?? 0) + Number(topupAmount.trim()))} ₫
-                        </strong>
-                      </div>
-                    )}
-                    {formErr && <div className="inline-err">{formErr}</div>}
-                    <button type="submit" className="btn btn-primary" disabled={isDisabled}>
-                      <ShieldCheck size={16} /> Bước 1: Tạo mã xác nhận nạp tiền
-                    </button>
-                  </form>
-                ) : (
-                  <form className="confirm-receipt" onSubmit={(e) => void handleConfirmTopup(e)}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span className="eyebrow">BƯỚC 2 · XÁC NHẬN CHỐNG NHẦM LẪN</span>
-                      <span className="tag amber">Hiệu lực 2 phút · Dùng 1 lần</span>
-                    </div>
-
-                    <div className="receipt-rows">
-                      <div className="receipt-row">
-                        <span>Chủ thẻ</span>
-                        <strong>{challenge.customerName}</strong>
-                      </div>
-                      <div className="receipt-row">
-                        <span>Số tiền nạp</span>
-                        <strong style={{ color: '#6ee7b7', fontSize: 16 }}>
-                          +{money.format(challenge.amount)} ₫
-                        </strong>
-                      </div>
-                      <div className="receipt-row">
-                        <span>Bằng chữ</span>
-                        <strong>{moneyToVietnamese(challenge.amount)}</strong>
-                      </div>
-                      <div className="receipt-row">
-                        <span>Phương thức & Thu ngân</span>
-                        <strong>
-                          {challenge.paymentMethod === 'TRANSFER' ? 'Chuyển khoản QR' : 'Tiền mặt'} ·{' '}
-                          {challenge.staffName}
-                        </strong>
-                      </div>
-                    </div>
-
-                    <div className="confirm-code-box">
-                      <div>
-                        <small style={{ color: '#94a3b8', display: 'block', fontSize: 11 }}>
-                          Gõ lại chính xác mã này để ký APDU 0x31
-                        </small>
-                        <div className="confirm-code">{challenge.code}</div>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => setConfirmInput(challenge.code)}
-                        title="Điền nhanh mã khi thuyết trình"
-                      >
-                        Điền nhanh
-                      </button>
-                    </div>
-
-                    <div className="field">
-                      <label htmlFor="confirm-code-in">Nhập mã xác nhận nạp tiền</label>
-                      <input
-                        id="confirm-code-in"
-                        className="mono"
-                        autoFocus
-                        placeholder="VD: NAP-4821"
-                        value={confirmInput}
-                        onChange={(e) => {
-                          setConfirmInput(e.target.value.toUpperCase());
-                          setFormErr('');
-                        }}
-                      />
-                    </div>
-                    {formErr && <div className="inline-err">{formErr}</div>}
-                    <div style={{ display: 'flex', gap: 10 }}>
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        onClick={() => {
-                          setChallenge(null);
-                          setFormErr('');
-                        }}
-                      >
-                        Hủy phiếu
-                      </button>
-                      <button type="submit" className="btn btn-primary" style={{ flex: 1 }} disabled={isDisabled}>
-                        <CheckCircle2 size={16} /> Ký & Nạp tiền vào thẻ (0x31)
-                      </button>
-                    </div>
-                  </form>
-                )}
+          {/* 1. THANH TOÁN DỊCH VỤ */}
+          {opTab === 'debit' && (
+            <form className="form-grid" onSubmit={(e) => void handleDebit(e)}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ fontSize: 13, color: '#6b5869', fontWeight: 500 }}>Bảng giá dịch vụ Salon:</span>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={customDebitMode}
+                    onChange={(e) => {
+                      setCustomDebitMode(e.target.checked);
+                      setActiveBookingId(null);
+                    }}
+                  />
+                  Nhập số tiền tùy chỉnh
+                </label>
               </div>
-            )}
 
-            {/* TAB 2: POS CHECKOUT DEBIT */}
-            {opTab === 'debit' && (
-              <form className="form-grid" onSubmit={(e) => void handleDebit(e)}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontSize: 13, color: '#94a3b8' }}>Chọn dịch vụ Salon (tự tách tiền tích điểm):</span>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={customDebitMode}
-                      onChange={(e) => setCustomDebitMode(e.target.checked)}
-                    />
-                    Nhập tay số tiền
-                  </label>
-                </div>
-
-                {!customDebitMode ? (
-                  <div className="menu-list">
-                    {posMenu.map((item) => {
-                      const checked = selectedMenuIds.includes(item.id);
-                      return (
-                        <label key={item.id} className={`menu-item ${checked ? 'checked' : ''}`}>
-                          <span style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() =>
-                                setSelectedMenuIds((prev) =>
-                                  prev.includes(item.id) ? prev.filter((x) => x !== item.id) : [...prev, item.id]
-                                )
-                              }
-                            />
-                            <span>
-                              <b>{item.name}</b>
-                              {!item.eligibleForPoints && (
-                                <span className="tag amber" style={{ marginLeft: 8 }}>
-                                  Không tích điểm
-                                </span>
-                              )}
-                            </span>
+              {!customDebitMode ? (
+                <div className="menu-list">
+                  {posMenu.map((item) => {
+                    const checked = selectedMenuIds.includes(item.id);
+                    return (
+                      <label key={item.id} className={`menu-item ${checked ? 'checked' : ''}`}>
+                        <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setSelectedMenuIds((prev) =>
+                                prev.includes(item.id) ? prev.filter((x) => x !== item.id) : [...prev, item.id]
+                              )
+                            }
+                          />
+                          <span>
+                            <b>{item.name}</b>
+                            {!item.eligibleForPoints && (
+                              <span className="tag amber" style={{ marginLeft: 8 }}>
+                                Không tích điểm
+                              </span>
+                            )}
                           </span>
-                          <strong className="mono">{money.format(item.price)} ₫</strong>
-                        </label>
-                      );
-                    })}
+                        </span>
+                        <strong className="mono">{money.format(item.price)} ₫</strong>
+                      </label>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="two-col" style={{ gap: 12 }}>
+                  <div className="field">
+                    <label htmlFor="pos-debit-total">Tổng tiền hóa đơn (VND)</label>
+                    <input
+                      id="pos-debit-total"
+                      inputMode="numeric"
+                      value={debitInput}
+                      onChange={(e) => setDebitInput(e.target.value)}
+                    />
                   </div>
-                ) : (
+                  <div className="field">
+                    <label htmlFor="pos-debit-elig">Số tiền tính điểm thưởng</label>
+                    <input
+                      id="pos-debit-elig"
+                      inputMode="numeric"
+                      value={eligibleInput}
+                      onChange={(e) => setEligibleInput(e.target.value)}
+                    />
+                  </div>
+                  <div className="field" style={{ gridColumn: '1 / -1' }}>
+                    <label htmlFor="pos-debit-note">Ghi chú dịch vụ</label>
+                    <input
+                      id="pos-debit-note"
+                      placeholder="VD: Cắt tóc + gội dưỡng sinh"
+                      value={debitNote}
+                      onChange={(e) => setDebitNote(e.target.value)}
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="preview-box">
+                <span>
+                  Tổng thanh toán: <strong>{money.format(effectiveDebit)} ₫</strong>
+                </span>
+                <span>
+                  Tích lũy thêm: <strong>+{Math.floor(effectiveEligible / 10000)} điểm</strong>
+                </span>
+              </div>
+              {formErr && <div className="inline-err">{formErr}</div>}
+              <button type="submit" className="btn btn-primary" disabled={isDisabled}>
+                <CheckCircle2 size={16} /> Thanh toán hóa đơn
+              </button>
+            </form>
+          )}
+
+          {/* 2. NẠP TIỀN 2 BƯỚC CHỐNG NHẦM */}
+          {opTab === 'topup' && (
+            <div className="form-grid">
+              {!challenge ? (
+                <form className="form-grid" onSubmit={(e) => void handleCreateChallenge(e)}>
+                  <div className="field">
+                    <label htmlFor="pos-topup-amt">
+                      <span>Số tiền khách nộp (VND)</span>
+                      <span className="mono">Tối đa {money.format(card?.limit ?? 1_000_000)} ₫</span>
+                    </label>
+                    <input
+                      id="pos-topup-amt"
+                      inputMode="numeric"
+                      value={topupAmount}
+                      onChange={(e) => {
+                        setTopupAmount(e.target.value);
+                        setFormErr('');
+                      }}
+                    />
+                  </div>
+                  <div className="presets">
+                    {[100000, 200000, 300000, 500000].map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        className="preset-btn"
+                        onClick={() => {
+                          setTopupAmount(String(v));
+                          setFormErr('');
+                        }}
+                      >
+                        +{money.format(v)} ₫
+                      </button>
+                    ))}
+                  </div>
                   <div className="two-col" style={{ gap: 12 }}>
                     <div className="field">
-                      <label htmlFor="debit-total">Tổng tiền thanh toán (VND)</label>
-                      <input
-                        id="debit-total"
-                        inputMode="numeric"
-                        value={debitInput}
-                        onChange={(e) => setDebitInput(e.target.value)}
-                      />
+                      <label htmlFor="pos-topup-method">Hình thức thu tiền</label>
+                      <select
+                        id="pos-topup-method"
+                        value={paymentMethod}
+                        onChange={(e) => setPaymentMethod(e.target.value as 'CASH' | 'TRANSFER')}
+                      >
+                        <option value="CASH">Tiền mặt tại quầy</option>
+                        <option value="TRANSFER">Chuyển khoản ngân hàng</option>
+                      </select>
                     </div>
                     <div className="field">
-                      <label htmlFor="debit-elig">Tiền đủ điều kiện tích điểm</label>
+                      <label htmlFor="pos-topup-note">Ghi chú phiếu thu</label>
                       <input
-                        id="debit-elig"
-                        inputMode="numeric"
-                        value={eligibleInput}
-                        onChange={(e) => setEligibleInput(e.target.value)}
-                      />
-                    </div>
-                    <div className="field" style={{ gridColumn: '1 / -1' }}>
-                      <label htmlFor="debit-note">Mô tả hóa đơn</label>
-                      <input
-                        id="debit-note"
-                        placeholder="VD: Cắt tóc + gội đầu"
-                        value={debitNote}
-                        onChange={(e) => setDebitNote(e.target.value)}
+                        id="pos-topup-note"
+                        placeholder="VD: Khách nạp gói chăm sóc"
+                        value={topupNote}
+                        onChange={(e) => setTopupNote(e.target.value)}
                       />
                     </div>
                   </div>
-                )}
-
-                <div className="preview-box">
-                  <span>
-                    Tổng trừ: <strong>{money.format(effectiveDebit)} ₫</strong> (tích điểm trên{' '}
-                    {money.format(effectiveEligible)} ₫)
-                  </span>
-                  <strong style={{ color: '#c4b5fd' }}>+{Math.floor(effectiveEligible / 10000)} điểm</strong>
-                </div>
-                {formErr && <div className="inline-err">{formErr}</div>}
-                <button type="submit" className="btn btn-blue" disabled={isDisabled}>
-                  <Minus size={16} /> Thanh toán qua thẻ (INS 0x32)
-                </button>
-              </form>
-            )}
-
-            {/* TAB 3: REDEEM POINTS */}
-            {opTab === 'redeem' && (
-              <div className="form-grid">
-                {services.map((s) => {
-                  const enough = (card?.points ?? 0) >= s.points;
-                  return (
-                    <div key={s.id} className="service-card">
-                      <div>
-                        <b>
-                          #{s.id} · {s.name}
-                        </b>
-                        <small style={{ display: 'block', color: '#94a3b8', marginTop: 2 }}>
-                          Cần <strong style={{ color: '#c4b5fd' }}>{s.points} điểm</strong> · Thẻ hiện có{' '}
-                          {card?.points ?? 0} điểm
-                        </small>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-purple btn-sm"
-                        disabled={isDisabled || !enough}
-                        onClick={() => void handleRedeem(s)}
-                      >
-                        <Gift size={14} /> Đổi điểm (0x33)
-                      </button>
+                  {/^\d+$/.test(topupAmount.trim()) && Number(topupAmount.trim()) > 0 && (
+                    <div className="preview-box">
+                      <span>Bằng chữ: {moneyToVietnamese(Number(topupAmount.trim()))}</span>
+                      <strong>Số dư sau nạp: {money.format((card?.balance ?? 0) + Number(topupAmount.trim()))} ₫</strong>
                     </div>
-                  );
-                })}
-                {formErr && <div className="inline-err">{formErr}</div>}
-              </div>
-            )}
-
-            {/* TAB 4: PIN CHECK & CHANGE */}
-            {opTab === 'pin' && (
-              <div className="two-col" style={{ gap: 16 }}>
-                <div className="form-grid">
-                  <b style={{ fontSize: 13.5 }}>Kiểm tra PIN trực tiếp (INS 0x12)</b>
-                  <PinPad value={pinPadValue} onChange={setPinPadValue} disabled={isDisabled} />
-                  <button type="button" className="btn btn-ghost" disabled={isDisabled} onClick={() => void handleVerifyPin()}>
-                    Xác thực PIN ngay
+                  )}
+                  {formErr && <div className="inline-err">{formErr}</div>}
+                  <button type="submit" className="btn btn-primary" disabled={isDisabled}>
+                    Tạo phiếu xác nhận nạp tiền
                   </button>
-                </div>
-
-                <form className="form-grid" onSubmit={(e) => void handleChangePin(e)}>
-                  <b style={{ fontSize: 13.5 }}>Đổi mã PIN khách hàng (INS 0x13)</b>
-                  <div className="field">
-                    <label htmlFor="pin-old">PIN hiện tại (6 số)</label>
-                    <input
-                      id="pin-old"
-                      type="password"
-                      maxLength={6}
-                      inputMode="numeric"
-                      placeholder={`Mặc định ${card?.demoPinHint || '654321'}`}
-                      value={oldPin}
-                      onChange={(e) => setOldPin(e.target.value)}
-                    />
+                </form>
+              ) : (
+                <form className="confirm-receipt" onSubmit={(e) => void handleConfirmTopup(e)}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <b style={{ color: '#b82358' }}>Phiếu xác nhận thu tiền</b>
+                    <span className="tag amber">Hiệu lực 2 phút</span>
                   </div>
+                  <div className="receipt-rows">
+                    <div className="receipt-row">
+                      <span>Khách hàng</span>
+                      <strong>{challenge.customerName}</strong>
+                    </div>
+                    <div className="receipt-row">
+                      <span>Số tiền nạp</span>
+                      <strong style={{ color: '#d6336c', fontSize: 16 }}>+{money.format(challenge.amount)} ₫</strong>
+                    </div>
+                    <div className="receipt-row">
+                      <span>Bằng chữ</span>
+                      <strong>{moneyToVietnamese(challenge.amount)}</strong>
+                    </div>
+                    <div className="receipt-row">
+                      <span>Hình thức</span>
+                      <strong>{challenge.paymentMethod === 'TRANSFER' ? 'Chuyển khoản' : 'Tiền mặt'}</strong>
+                    </div>
+                  </div>
+
+                  <div className="confirm-code-box">
+                    <div>
+                      <small style={{ color: '#6b5869', display: 'block', fontSize: 11.5 }}>
+                        Nhập lại mã này để xác nhận không bấm nhầm
+                      </small>
+                      <div className="confirm-code">{challenge.code}</div>
+                    </div>
+                  </div>
+
                   <div className="field">
-                    <label htmlFor="pin-new">PIN mới (6 số)</label>
+                    <label htmlFor="pos-confirm-code">Nhập mã xác nhận phiếu thu</label>
                     <input
-                      id="pin-new"
-                      type="password"
-                      maxLength={6}
-                      inputMode="numeric"
-                      placeholder="Nhập 6 chữ số mới"
-                      value={newPin}
-                      onChange={(e) => setNewPin(e.target.value)}
+                      id="pos-confirm-code"
+                      className="mono"
+                      autoFocus
+                      placeholder="VD: NAP-4821"
+                      value={confirmInput}
+                      onChange={(e) => {
+                        setConfirmInput(e.target.value.toUpperCase());
+                        setFormErr('');
+                      }}
                     />
                   </div>
                   {formErr && <div className="inline-err">{formErr}</div>}
-                  <button type="submit" className="btn btn-primary" disabled={isDisabled}>
-                    <KeyRound size={15} /> Lưu mã PIN mới
-                  </button>
+                  <div style={{ display: 'flex', gap: 10 }}>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => {
+                        setChallenge(null);
+                        setFormErr('');
+                      }}
+                    >
+                      Quay lại
+                    </button>
+                    <button type="submit" className="btn btn-primary" style={{ flex: 1 }} disabled={isDisabled}>
+                      <CheckCircle2 size={16} /> Hoàn tất nạp tiền
+                    </button>
+                  </div>
                 </form>
-              </div>
-            )}
-          </section>
+              )}
+            </div>
+          )}
 
-          {/* Mini Recent Feed */}
-          <section className="panel" style={{ padding: '16px 18px' }}>
-            <div className="panel-head" style={{ marginBottom: 10 }}>
-              <div>
-                <span className="eyebrow">NHẬT KÝ QUẦY GẦN NHẤT</span>
-                <h3>5 giao dịch mới nhất</h3>
+          {/* 3. ĐỔI ĐIỂM THƯỞNG */}
+          {opTab === 'redeem' && (
+            <div className="form-grid">
+              {services.map((s) => {
+                const enough = (card?.points ?? 0) >= s.points;
+                return (
+                  <div key={s.id} className="service-card">
+                    <div>
+                      <b>{s.name}</b>
+                      <div style={{ fontSize: 12.5, color: '#6b5869', marginTop: 3 }}>
+                        Cần <strong style={{ color: '#d6336c' }}>{s.points} điểm</strong> · Khách đang có{' '}
+                        {card?.points ?? 0} điểm
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={isDisabled || !enough}
+                      onClick={() => void handleRedeem(s)}
+                    >
+                      <Gift size={14} /> Đổi quà
+                    </button>
+                  </div>
+                );
+              })}
+              {formErr && <div className="inline-err">{formErr}</div>}
+            </div>
+          )}
+
+          {/* 4. ĐỔI MÃ PIN */}
+          {opTab === 'pin' && (
+            <form className="form-grid" onSubmit={(e) => void handleChangePin(e)}>
+              <div className="field">
+                <label htmlFor="pos-old-pin">Mã PIN hiện tại (6 chữ số)</label>
+                <input
+                  id="pos-old-pin"
+                  type="password"
+                  maxLength={6}
+                  inputMode="numeric"
+                  placeholder="Nhập mã PIN hiện tại"
+                  value={oldPin}
+                  onChange={(e) => setOldPin(e.target.value)}
+                />
               </div>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => onOpenLog(transactions[0]?.id ?? -1)}
-              >
-                Soi toàn bộ APDU
+              <div className="field">
+                <label htmlFor="pos-new-pin">Mã PIN mới (6 chữ số)</label>
+                <input
+                  id="pos-new-pin"
+                  type="password"
+                  maxLength={6}
+                  inputMode="numeric"
+                  placeholder="Nhập 6 chữ số mới"
+                  value={newPin}
+                  onChange={(e) => setNewPin(e.target.value)}
+                />
+              </div>
+              {formErr && <div className="inline-err">{formErr}</div>}
+              <button type="submit" className="btn btn-primary" disabled={isDisabled}>
+                <KeyRound size={15} /> Cập nhật mã PIN
               </button>
-            </div>
-            <div className="form-grid" style={{ gap: 7 }}>
-              {transactions.slice(0, 5).map((tx) => (
-                <div
-                  key={tx.id}
-                  onClick={() => onOpenLog(tx.id)}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 10,
-                    padding: '9px 11px',
-                    borderRadius: 9,
-                    background: '#0a1222',
-                    border: '1px solid #22334f',
-                    fontSize: 12.5,
-                    cursor: 'pointer',
-                  }}
-                >
-                  <span className={`dot ${tx.ok ? '' : 'bad'}`} />
-                  <span className="mono" style={{ color: '#7dd3fc' }}>
-                    {tx.ins}
-                  </span>
-                  <span style={{ fontWeight: 500 }}>{tx.description}</span>
-                  <span className="tag ok" style={{ marginLeft: 'auto' }}>
-                    {tx.statusWord}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </section>
-        </div>
+            </form>
+          )}
+        </section>
       </div>
     </div>
   );

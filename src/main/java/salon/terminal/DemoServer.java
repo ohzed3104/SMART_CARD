@@ -2,6 +2,8 @@ package salon.terminal;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonSyntaxException;
@@ -12,10 +14,13 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
-/** Local-only REST API for the multi-portal React demo; all card ops run on real jCardSim SalonApplet. */
+/** REST API for Rosé Hair Salon (Web Staff/Admin + Android Customer App + SePay Webhook). */
 public final class DemoServer {
     private static final Pattern LOCAL_ORIGIN = Pattern.compile("^https?://(localhost|127\\.0\\.0\\.1)(:\\d+)?$");
     private static final Gson GSON = new GsonBuilder().serializeNulls().create();
@@ -23,23 +28,45 @@ public final class DemoServer {
     private final AuthService auth = new AuthService();
     private final PostgresMirror postgres = new PostgresMirror();
     private final CardFleetService fleet = new CardFleetService(postgres);
+    private final CustomerPortalService customerPortal = new CustomerPortalService(fleet, auth, postgres);
 
     private DemoServer() {}
 
     public static void main(String[] args) throws Exception {
         DemoServer app = new DemoServer();
         app.fleet.ensureInitialized();
+        app.customerPortal.seedDefaultAccounts();
         int port = args.length > 0 ? Integer.parseInt(args[0]) : 8081;
-        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
+        // Bind 0.0.0.0 so Android Emulator (10.0.2.2) and LAN devices can reach the API
+        HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
 
-        // System & Auth
+        // System & Staff/Admin Auth
         server.createContext("/api/health", app::health);
         server.createContext("/api/auth/accounts", app::demoAccounts);
         server.createContext("/api/auth/login", app::login);
         server.createContext("/api/auth/logout", app::logout);
         server.createContext("/api/auth/me", app::me);
 
-        // Card & Staff POS operations
+        // Customer Android App Portal (RBAC: CUSTOMER)
+        server.createContext("/api/customer/register", app::customerRegister);
+        server.createContext("/api/customer/login", app::customerLogin);
+        server.createContext("/api/customer/dashboard", app::customerDashboard);
+        server.createContext("/api/customer/bookings", app::customerBookings);
+        server.createContext("/api/customer/bookings/cancel", app::customerCancelBooking);
+        server.createContext("/api/customer/sepay/create", app::customerCreateSepay);
+        server.createContext("/api/customer/sepay/status", app::customerSepayStatus);
+        server.createContext("/api/customer/report-lost", app::customerReportLost);
+
+        // SePay Automated Webhook
+        server.createContext("/api/webhooks/sepay", app::sepayWebhook);
+
+        // Staff POS Portal (RBAC: STAFF / ADMIN)
+        server.createContext("/api/staff/overview", app::staffOverview);
+        server.createContext("/api/staff/topup/challenge", app::topupChallenge);
+        server.createContext("/api/staff/topup/confirm", app::topupConfirm);
+        server.createContext("/api/staff/bookings/complete", app::staffCompleteBooking);
+
+        // Card Operations (STAFF / ADMIN)
         server.createContext("/api/card/state", app::state);
         server.createContext("/api/card/tap", app::tap);
         server.createContext("/api/card/reset", app::reset);
@@ -51,11 +78,7 @@ public final class DemoServer {
         server.createContext("/api/card/idempotency-demo", app::idempotencyDemo);
         server.createContext("/api/card/photo", app::getPhoto);
 
-        // Anti-mistake Top-up flow for Staff
-        server.createContext("/api/staff/topup/challenge", app::topupChallenge);
-        server.createContext("/api/staff/topup/confirm", app::topupConfirm);
-
-        // Admin Portal (RBAC: ADMIN role required when authenticated)
+        // Admin Portal (RBAC: ADMIN ONLY)
         server.createContext("/api/admin/overview", app::adminOverview);
         server.createContext("/api/admin/cards/issue", app::issueCard);
         server.createContext("/api/admin/cards/reissue", app::reissueCard);
@@ -64,19 +87,20 @@ public final class DemoServer {
         server.createContext("/api/admin/lock-pin", app::lockPin);
         server.createContext("/api/admin/unblock-pin", app::unblockPin);
         server.createContext("/api/admin/postgres/probe", app::probePostgres);
+        server.createContext("/api/admin/sepay/simulate", app::adminSimulateSepay);
 
-        // Security & Attack Lab
+        // Security & Technical Lab (RBAC: ADMIN ONLY)
         server.createContext("/api/lab/replay", app::labReplay);
         server.createContext("/api/lab/tamper", app::labTamper);
         server.createContext("/api/lab/network-drop", app::labNetworkDrop);
         server.createContext("/api/lab/retry", app::labRetry);
         server.createContext("/api/lab/reconcile", app::labReconcile);
 
-        // Database / Audit Mirror
+        // Legacy/Full Overview (ADMIN or unauthenticated CLI test)
         server.createContext("/api/database/overview", app::overview);
 
         server.start();
-        System.out.println("Virtual card API: http://localhost:" + port + " (" + app.postgres.statusMessage() + ")");
+        System.out.println("Rosé Salon API: http://0.0.0.0:" + port + " (" + app.postgres.statusMessage() + ")");
     }
 
     private void health(HttpExchange ex) throws IOException {
@@ -98,8 +122,7 @@ public final class DemoServer {
         if (!method(ex, "POST")) return;
         try {
             JsonObject body = readJson(ex);
-            AuthService.SessionInfo session = auth.login(optString(body, "username"), optString(body, "password"));
-            respondJson(ex, 200, session);
+            respondJson(ex, 200, auth.login(optString(body, "username"), optString(body, "password")));
         } catch (Exception e) {
             error(ex, 401, e);
         }
@@ -121,8 +144,205 @@ public final class DemoServer {
         respondJson(ex, 200, session);
     }
 
+    /* ==================== CUSTOMER PORTAL (ANDROID APP) ==================== */
+    private void customerRegister(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        try {
+            JsonObject body = readJson(ex);
+            AuthService.SessionInfo session = customerPortal.register(
+                    optString(body, "phone"),
+                    optString(body, "password"),
+                    optString(body, "fullName")
+            );
+            respondJson(ex, 200, session);
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void customerLogin(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        try {
+            JsonObject body = readJson(ex);
+            AuthService.SessionInfo session = customerPortal.login(
+                    optString(body, "phone"),
+                    optString(body, "password")
+            );
+            respondJson(ex, 200, session);
+        } catch (Exception e) {
+            error(ex, 401, e);
+        }
+    }
+
+    private void customerDashboard(HttpExchange ex) throws IOException {
+        if (!method(ex, "GET")) return;
+        AuthService.SessionInfo customer = requireCustomer(ex);
+        if (customer == null) return;
+        try {
+            respondJson(ex, 200, customerPortal.customerDashboard(customer.customerNum(), customer.phone()));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void customerBookings(HttpExchange ex) throws IOException {
+        if ("GET".equals(ex.getRequestMethod())) {
+            addCorsHeaders(ex);
+            AuthService.SessionInfo customer = requireCustomer(ex);
+            if (customer == null) return;
+            try {
+                var dash = customerPortal.customerDashboard(customer.customerNum(), customer.phone());
+                respondJson(ex, 200, Map.of("bookings", dash.bookings()));
+            } catch (Exception e) {
+                error(ex, 400, e);
+            }
+            return;
+        }
+        if (!method(ex, "POST")) return;
+        AuthService.SessionInfo customer = requireCustomer(ex);
+        if (customer == null) return;
+        try {
+            JsonObject body = readJson(ex);
+            List<Integer> serviceIds = new ArrayList<>();
+            if (body.has("serviceIds") && body.get("serviceIds").isJsonArray()) {
+                JsonArray arr = body.getAsJsonArray("serviceIds");
+                for (JsonElement el : arr) serviceIds.add(el.getAsInt());
+            }
+            respondJson(ex, 200, customerPortal.createBooking(
+                    customer.customerNum(),
+                    serviceIds,
+                    optString(body, "stylist"),
+                    optString(body, "appointmentTime"),
+                    optString(body, "note")
+            ));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void customerCancelBooking(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        AuthService.SessionInfo customer = requireCustomer(ex);
+        if (customer == null) return;
+        try {
+            JsonObject body = readJson(ex);
+            respondJson(ex, 200, customerPortal.cancelBooking(customer.customerNum(), optString(body, "bookingId")));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void customerCreateSepay(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        AuthService.SessionInfo customer = requireCustomer(ex);
+        if (customer == null) return;
+        try {
+            JsonObject body = readJson(ex);
+            int amount = reqInt(body, "amount");
+            respondJson(ex, 200, customerPortal.createSepayOrder(customer.customerNum(), amount));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void customerSepayStatus(HttpExchange ex) throws IOException {
+        if (!method(ex, "GET")) return;
+        AuthService.SessionInfo customer = requireCustomer(ex);
+        if (customer == null) return;
+        try {
+            String code = queryParam(ex, "orderCode");
+            var order = customerPortal.getOrderForCustomer(customer.customerNum(), code);
+            var card = fleet.findCardByCustomerNum(customer.customerNum());
+            respondJson(ex, 200, Map.of("order", order, "card", card));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void customerReportLost(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        AuthService.SessionInfo customer = requireCustomer(ex);
+        if (customer == null) return;
+        try {
+            var card = fleet.reportCardLost(customer.customerNum(), customer.username(), customer.fullName());
+            respondJson(ex, 200, card);
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    /* ==================== SEPAY WEBHOOK ==================== */
+    private void sepayWebhook(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        String authHeader = ex.getRequestHeaders().getFirst("Authorization");
+        if (!customerPortal.verifySepayApiKey(authHeader)) {
+            respondJson(ex, 401, Map.of("success", false, "error", "Invalid SePay Apikey"));
+            return;
+        }
+        try {
+            JsonObject body = readJson(ex);
+            String txId = body.has("id") && !body.get("id").isJsonNull() ? body.get("id").getAsString() : optString(body, "referenceCode");
+            String transferType = optString(body, "transferType");
+            int amount = reqInt(body, "transferAmount");
+            String content = optString(body, "content");
+            if (content == null || content.isBlank()) content = optString(body, "description");
+            respondJson(ex, 200, customerPortal.handleSepayWebhook(txId, transferType, amount, content));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void adminSimulateSepay(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
+        try {
+            JsonObject body = readJson(ex);
+            String orderCode = optString(body, "orderCode");
+            int amount = reqInt(body, "amount");
+            respondJson(ex, 200, customerPortal.handleSepayWebhook(
+                    "SIM-" + System.currentTimeMillis(), "in", amount, "Thanh toan " + orderCode
+            ));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    /* ==================== STAFF POS PORTAL ==================== */
+    private void staffOverview(HttpExchange ex) throws IOException {
+        if (!method(ex, "GET")) return;
+        AuthService.SessionInfo actor = requireStaffOrAdmin(ex);
+        if (actor == null) return;
+        try {
+            CardFleetService.OverviewPayload full = fleet.overview(queryParam(ex, "cardId"));
+            Map<String, Object> scoped = new LinkedHashMap<>();
+            scoped.put("connected", true);
+            scoped.put("card", full.card());
+            scoped.put("cards", full.cards());
+            scoped.put("services", full.services());
+            scoped.put("posMenu", full.posMenu());
+            scoped.put("bookings", customerPortal.allBookings());
+            scoped.put("shiftTransactions", fleet.transactionsForActor(actor.username()));
+            respondJson(ex, 200, scoped);
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void staffCompleteBooking(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        if (requireStaffOrAdmin(ex) == null) return;
+        try {
+            JsonObject body = readJson(ex);
+            respondJson(ex, 200, customerPortal.completeBooking(optString(body, "bookingId")));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    /* ==================== CARD OPERATIONS ==================== */
     private void state(HttpExchange ex) throws IOException {
         if (!method(ex, "GET")) return;
+        if (requireStaffOrAdmin(ex) == null) return;
         try {
             respondJson(ex, 200, fleet.state(queryParam(ex, "cardId")));
         } catch (Exception e) {
@@ -132,9 +352,10 @@ public final class DemoServer {
 
     private void tap(HttpExchange ex) throws IOException {
         if (!method(ex, "POST")) return;
+        AuthService.SessionInfo actor = requireStaffOrAdmin(ex);
+        if (actor == null) return;
         try {
             JsonObject body = readJson(ex);
-            AuthService.SessionInfo actor = resolveSession(ex);
             respondJson(ex, 200, fleet.tap(optString(body, "cardId"), actorId(actor), actorName(actor)));
         } catch (Exception e) {
             error(ex, 400, e);
@@ -143,6 +364,7 @@ public final class DemoServer {
 
     private void reset(HttpExchange ex) throws IOException {
         if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
         try {
             JsonObject body = readJson(ex);
             AuthService.SessionInfo actor = resolveSession(ex);
@@ -154,10 +376,11 @@ public final class DemoServer {
 
     private void credit(HttpExchange ex) throws IOException {
         if (!method(ex, "POST")) return;
+        AuthService.SessionInfo actor = requireStaffOrAdmin(ex);
+        if (actor == null) return;
         try {
             JsonObject body = readJson(ex);
             int amount = reqInt(body, "amount");
-            AuthService.SessionInfo actor = resolveSession(ex);
             respondJson(ex, 200, fleet.credit(
                     optString(body, "cardId"),
                     amount,
@@ -175,14 +398,14 @@ public final class DemoServer {
 
     private void topupChallenge(HttpExchange ex) throws IOException {
         if (!method(ex, "POST")) return;
-        AuthService.SessionInfo actor = requireAuth(ex);
+        AuthService.SessionInfo actor = requireStaffOrAdmin(ex);
         if (actor == null) return;
         try {
             JsonObject body = readJson(ex);
             String cardId = optString(body, "cardId");
             int amount = reqInt(body, "amount");
             CardFleetService.CardState current = fleet.state(cardId);
-            if (current.revoked()) throw new IllegalStateException("Thẻ đã bị thu hồi");
+            if (current.revoked() || current.reportedLost()) throw new IllegalStateException("Thẻ đang bị khóa hoặc thu hồi");
             if (current.pinLocked()) throw new IllegalStateException("Thẻ đang bị khóa PIN");
             if (amount < 1 || amount > current.limit()) {
                 throw new IllegalArgumentException("Số tiền nạp phải từ 1 đến " + current.limit() + " đồng");
@@ -190,15 +413,10 @@ public final class DemoServer {
             if ((long) current.balance() + amount > current.limit()) {
                 throw new IllegalArgumentException("Số dư sau nạp vượt hạn mức ví tối đa " + current.limit() + " đồng");
             }
-            AuthService.TopupChallenge challenge = auth.createTopupChallenge(
-                    current.cardId(),
-                    current.name(),
-                    amount,
-                    optString(body, "paymentMethod"),
-                    optString(body, "note"),
-                    actor
-            );
-            respondJson(ex, 200, challenge);
+            respondJson(ex, 200, auth.createTopupChallenge(
+                    current.cardId(), current.name(), amount,
+                    optString(body, "paymentMethod"), optString(body, "note"), actor
+            ));
         } catch (Exception e) {
             error(ex, 400, e);
         }
@@ -206,7 +424,7 @@ public final class DemoServer {
 
     private void topupConfirm(HttpExchange ex) throws IOException {
         if (!method(ex, "POST")) return;
-        AuthService.SessionInfo actor = requireAuth(ex);
+        AuthService.SessionInfo actor = requireStaffOrAdmin(ex);
         if (actor == null) return;
         try {
             JsonObject body = readJson(ex);
@@ -215,17 +433,11 @@ public final class DemoServer {
             String cardId = optString(body, "cardId");
             int amount = reqInt(body, "amount");
             AuthService.TopupChallenge verified = auth.consumeTopupChallenge(challengeId, confirmCode, cardId, amount, actor);
-            CardFleetService.CardState after = fleet.credit(
-                    verified.cardId(),
-                    verified.amount(),
-                    optString(body, "pin"),
-                    verified.code(),
-                    verified.paymentMethod(),
-                    verified.note(),
-                    actor.username(),
-                    actor.fullName()
-            );
-            respondJson(ex, 200, after);
+            respondJson(ex, 200, fleet.credit(
+                    verified.cardId(), verified.amount(), optString(body, "pin"),
+                    verified.code(), verified.paymentMethod(), verified.note(),
+                    actor.username(), actor.fullName()
+            ));
         } catch (Exception e) {
             error(ex, 400, e);
         }
@@ -233,20 +445,24 @@ public final class DemoServer {
 
     private void debit(HttpExchange ex) throws IOException {
         if (!method(ex, "POST")) return;
+        AuthService.SessionInfo actor = requireStaffOrAdmin(ex);
+        if (actor == null) return;
         try {
             JsonObject body = readJson(ex);
             int amount = reqInt(body, "amount");
             Integer eligible = optInt(body, "eligibleAmount");
-            AuthService.SessionInfo actor = resolveSession(ex);
-            respondJson(ex, 200, fleet.debit(
-                    optString(body, "cardId"),
-                    amount,
-                    eligible,
-                    optString(body, "pin"),
-                    optString(body, "note"),
-                    actorId(actor),
-                    actorName(actor)
-            ));
+            CardFleetService.CardState next = fleet.debit(
+                    optString(body, "cardId"), amount, eligible, optString(body, "pin"),
+                    optString(body, "note"), actorId(actor), actorName(actor)
+            );
+            String bookingId = optString(body, "bookingId");
+            if (bookingId != null && !bookingId.isBlank()) {
+                try {
+                    customerPortal.completeBooking(bookingId);
+                } catch (Exception ignored) {
+                }
+            }
+            respondJson(ex, 200, next);
         } catch (Exception e) {
             error(ex, 400, e);
         }
@@ -254,16 +470,14 @@ public final class DemoServer {
 
     private void redeem(HttpExchange ex) throws IOException {
         if (!method(ex, "POST")) return;
+        AuthService.SessionInfo actor = requireStaffOrAdmin(ex);
+        if (actor == null) return;
         try {
             JsonObject body = readJson(ex);
             Integer serviceId = optInt(body, "serviceId");
-            AuthService.SessionInfo actor = resolveSession(ex);
             respondJson(ex, 200, fleet.redeem(
-                    optString(body, "cardId"),
-                    serviceId == null ? 1 : serviceId,
-                    optString(body, "pin"),
-                    actorId(actor),
-                    actorName(actor)
+                    optString(body, "cardId"), serviceId == null ? 1 : serviceId,
+                    optString(body, "pin"), actorId(actor), actorName(actor)
             ));
         } catch (Exception e) {
             error(ex, 400, e);
@@ -272,14 +486,12 @@ public final class DemoServer {
 
     private void verifyPin(HttpExchange ex) throws IOException {
         if (!method(ex, "POST")) return;
+        AuthService.SessionInfo actor = requireStaffOrAdmin(ex);
+        if (actor == null) return;
         try {
             JsonObject body = readJson(ex);
-            AuthService.SessionInfo actor = resolveSession(ex);
             respondJson(ex, 200, fleet.verifyPinDemo(
-                    optString(body, "cardId"),
-                    optString(body, "pin"),
-                    actorId(actor),
-                    actorName(actor)
+                    optString(body, "cardId"), optString(body, "pin"), actorId(actor), actorName(actor)
             ));
         } catch (Exception e) {
             error(ex, 400, e);
@@ -288,15 +500,13 @@ public final class DemoServer {
 
     private void changePin(HttpExchange ex) throws IOException {
         if (!method(ex, "POST")) return;
+        AuthService.SessionInfo actor = requireStaffOrAdmin(ex);
+        if (actor == null) return;
         try {
             JsonObject body = readJson(ex);
-            AuthService.SessionInfo actor = resolveSession(ex);
             respondJson(ex, 200, fleet.changePin(
-                    optString(body, "cardId"),
-                    optString(body, "currentPin"),
-                    optString(body, "newPin"),
-                    actorId(actor),
-                    actorName(actor)
+                    optString(body, "cardId"), optString(body, "currentPin"), optString(body, "newPin"),
+                    actorId(actor), actorName(actor)
             ));
         } catch (Exception e) {
             error(ex, 400, e);
@@ -305,15 +515,13 @@ public final class DemoServer {
 
     private void idempotencyDemo(HttpExchange ex) throws IOException {
         if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
         try {
             JsonObject body = readJson(ex);
             Integer amount = optInt(body, "amount");
             AuthService.SessionInfo actor = resolveSession(ex);
             respondJson(ex, 200, fleet.idempotencyDemo(
-                    optString(body, "cardId"),
-                    amount == null ? 10_000 : amount,
-                    actorId(actor),
-                    actorName(actor)
+                    optString(body, "cardId"), amount == null ? 10_000 : amount, actorId(actor), actorName(actor)
             ));
         } catch (Exception e) {
             error(ex, 400, e);
@@ -340,11 +548,25 @@ public final class DemoServer {
         }
     }
 
+    /* ==================== ADMIN PORTAL ==================== */
     private void adminOverview(HttpExchange ex) throws IOException {
         if (!method(ex, "GET")) return;
         if (!requireAdmin(ex)) return;
         try {
-            respondJson(ex, 200, fleet.overview(queryParam(ex, "cardId")));
+            CardFleetService.OverviewPayload ov = fleet.overview(queryParam(ex, "cardId"));
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("connected", ov.connected());
+            out.put("source", ov.source());
+            out.put("postgresConnected", ov.postgresConnected());
+            out.put("card", ov.card());
+            out.put("cards", ov.cards());
+            out.put("services", ov.services());
+            out.put("posMenu", ov.posMenu());
+            out.put("stats", ov.stats());
+            out.put("transactions", ov.transactions());
+            out.put("bookings", customerPortal.allBookings());
+            out.put("sepayOrders", customerPortal.allSepayOrders());
+            respondJson(ex, 200, out);
         } catch (Exception e) {
             error(ex, 400, e);
         }
@@ -372,7 +594,11 @@ public final class DemoServer {
         try {
             JsonObject body = readJson(ex);
             AuthService.SessionInfo actor = resolveSession(ex);
-            respondJson(ex, 200, fleet.reissueCard(optString(body, "cardId"), actorId(actor), actorName(actor)));
+            CardFleetService.CardState created = fleet.reissueCard(
+                    optString(body, "cardId"), actorId(actor), actorName(actor)
+            );
+            customerPortal.rebindCardForCustomer(created.customerNum(), created.cardId());
+            respondJson(ex, 200, created);
         } catch (Exception e) {
             error(ex, 400, e);
         }
@@ -385,11 +611,8 @@ public final class DemoServer {
             JsonObject body = readJson(ex);
             AuthService.SessionInfo actor = resolveSession(ex);
             respondJson(ex, 200, fleet.updateProfile(
-                    optString(body, "cardId"),
-                    optString(body, "name"),
-                    reqInt(body, "tier"),
-                    actorId(actor),
-                    actorName(actor)
+                    optString(body, "cardId"), optString(body, "name"), reqInt(body, "tier"),
+                    actorId(actor), actorName(actor)
             ));
         } catch (Exception e) {
             error(ex, 400, e);
@@ -403,10 +626,7 @@ public final class DemoServer {
             JsonObject body = readJson(ex);
             AuthService.SessionInfo actor = resolveSession(ex);
             respondJson(ex, 200, fleet.uploadPhoto(
-                    optString(body, "cardId"),
-                    optString(body, "dataUrl"),
-                    actorId(actor),
-                    actorName(actor)
+                    optString(body, "cardId"), optString(body, "dataUrl"), actorId(actor), actorName(actor)
             ));
         } catch (Exception e) {
             error(ex, 400, e);
@@ -415,6 +635,7 @@ public final class DemoServer {
 
     private void lockPin(HttpExchange ex) throws IOException {
         if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
         try {
             JsonObject body = readJson(ex);
             AuthService.SessionInfo actor = resolveSession(ex);
@@ -440,11 +661,17 @@ public final class DemoServer {
         if (!method(ex, "POST")) return;
         if (!requireAdmin(ex)) return;
         boolean ok = postgres.probe();
+        if (ok) {
+            fleet.syncAllToPostgres();
+            customerPortal.syncAllToPostgres();
+        }
         respondJson(ex, 200, Map.of("connected", ok, "status", postgres.statusMessage()));
     }
 
+    /* ==================== SECURITY LAB (ADMIN ONLY) ==================== */
     private void labReplay(HttpExchange ex) throws IOException {
         if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
         try {
             JsonObject body = readJson(ex);
             AuthService.SessionInfo actor = resolveSession(ex);
@@ -456,6 +683,7 @@ public final class DemoServer {
 
     private void labTamper(HttpExchange ex) throws IOException {
         if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
         try {
             JsonObject body = readJson(ex);
             AuthService.SessionInfo actor = resolveSession(ex);
@@ -467,15 +695,13 @@ public final class DemoServer {
 
     private void labNetworkDrop(HttpExchange ex) throws IOException {
         if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
         try {
             JsonObject body = readJson(ex);
             Integer amount = optInt(body, "amount");
             AuthService.SessionInfo actor = resolveSession(ex);
             respondJson(ex, 200, fleet.simulateNetworkDrop(
-                    optString(body, "cardId"),
-                    amount == null ? 10_000 : amount,
-                    actorId(actor),
-                    actorName(actor)
+                    optString(body, "cardId"), amount == null ? 10_000 : amount, actorId(actor), actorName(actor)
             ));
         } catch (Exception e) {
             error(ex, 400, e);
@@ -484,14 +710,12 @@ public final class DemoServer {
 
     private void labRetry(HttpExchange ex) throws IOException {
         if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
         try {
             JsonObject body = readJson(ex);
             AuthService.SessionInfo actor = resolveSession(ex);
             respondJson(ex, 200, fleet.retryPending(
-                    optString(body, "cardId"),
-                    optString(body, "pin"),
-                    actorId(actor),
-                    actorName(actor)
+                    optString(body, "cardId"), optString(body, "pin"), actorId(actor), actorName(actor)
             ));
         } catch (Exception e) {
             error(ex, 400, e);
@@ -512,6 +736,7 @@ public final class DemoServer {
 
     private void overview(HttpExchange ex) throws IOException {
         if (!method(ex, "GET")) return;
+        if (!requireAdmin(ex)) return;
         try {
             respondJson(ex, 200, fleet.overview(queryParam(ex, "cardId")));
         } catch (Exception e) {
@@ -519,14 +744,32 @@ public final class DemoServer {
         }
     }
 
+    /* ==================== RBAC HELPERS ==================== */
     private AuthService.SessionInfo resolveSession(HttpExchange ex) {
         return auth.resolve(ex.getRequestHeaders().getFirst("X-Session-Token"));
     }
 
-    private AuthService.SessionInfo requireAuth(HttpExchange ex) throws IOException {
+    private AuthService.SessionInfo requireCustomer(HttpExchange ex) throws IOException {
         AuthService.SessionInfo session = resolveSession(ex);
         if (session == null) {
-            respondJson(ex, 401, Map.of("error", "Vui lòng đăng nhập trước khi thực hiện thao tác này"));
+            respondJson(ex, 401, Map.of("error", "Vui lòng đăng nhập tài khoản khách hàng"));
+            return null;
+        }
+        if (!session.isCustomer()) {
+            respondJson(ex, 403, Map.of("error", "API này chỉ dành cho ứng dụng Khách hàng"));
+            return null;
+        }
+        return session;
+    }
+
+    private AuthService.SessionInfo requireStaffOrAdmin(HttpExchange ex) throws IOException {
+        AuthService.SessionInfo session = resolveSession(ex);
+        if (session == null) {
+            respondJson(ex, 401, Map.of("error", "Vui lòng đăng nhập tài khoản Nhân viên hoặc Quản trị viên"));
+            return null;
+        }
+        if (!session.isStaffOrAdmin()) {
+            respondJson(ex, 403, Map.of("error", "Không có quyền truy cập nghiệp vụ quầy (403 Forbidden)"));
             return null;
         }
         return session;
@@ -551,11 +794,11 @@ public final class DemoServer {
     }
 
     private static String actorId(AuthService.SessionInfo s) {
-        return s == null ? "demo-cli" : s.username();
+        return s == null ? "system" : s.username();
     }
 
     private static String actorName(AuthService.SessionInfo s) {
-        return s == null ? "Demo CLI" : s.fullName();
+        return s == null ? "Hệ thống" : s.fullName();
     }
 
     private static JsonObject readJson(HttpExchange ex) throws IOException {
@@ -624,7 +867,7 @@ public final class DemoServer {
         ex.getResponseHeaders().set("Access-Control-Allow-Origin", allowed);
         ex.getResponseHeaders().set("Vary", "Origin");
         ex.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-        ex.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, X-Session-Token");
+        ex.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, X-Session-Token, Authorization");
     }
 
     private void error(HttpExchange ex, int status, Exception e) throws IOException {
@@ -634,6 +877,8 @@ public final class DemoServer {
     private void respondJson(HttpExchange ex, int status, Object payload) throws IOException {
         addCorsHeaders(ex);
         ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        ex.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
+        ex.getResponseHeaders().set("Cache-Control", "no-store");
         byte[] bytes = GSON.toJson(payload).getBytes(StandardCharsets.UTF_8);
         ex.sendResponseHeaders(status, bytes.length);
         try (var output = ex.getResponseBody()) {

@@ -1,62 +1,65 @@
 param([int]$ApiPort = 8081)
 $ErrorActionPreference = 'Stop'
 $base = "http://127.0.0.1:$ApiPort"
-Write-Host "Kiểm tra backend $base" -ForegroundColor Cyan
+Write-Host "Kiểm tra toàn diện Rosé Hair Salon API ($base)" -ForegroundColor Cyan
+
 $health = Invoke-RestMethod "$base/api/health" -TimeoutSec 3
 if (-not $health.ok) { throw 'Health check thất bại.' }
 Write-Host ("[HEALTH] mode={0}  mirror={1}" -f $health.mode, $health.mirrorStatus)
 
-# 1. Login STAFF & ADMIN
+# 1. Unauthenticated must get 401 on protected card & admin endpoints
+$unauth401 = $false
+try { Invoke-RestMethod "$base/api/card/state" | Out-Null } catch { if ($_.Exception.Response.StatusCode.value__ -eq 401) { $unauth401 = $true } }
+if (-not $unauth401) { throw 'Bảo mật thất bại: /api/card/state không chặn 401 khi thiếu token!' }
+Write-Host "[AUTH]   Unauthenticated -> 401 OK"
+
+# 2. Login 3 roles: CUSTOMER, STAFF, ADMIN
 $staff = Invoke-RestMethod -Method Post -Uri "$base/api/auth/login" -Body '{"username":"staff01","password":"1234"}' -ContentType 'application/json'
 $admin = Invoke-RestMethod -Method Post -Uri "$base/api/auth/login" -Body '{"username":"admin","password":"admin123"}' -ContentType 'application/json'
-$staffHeaders = @{ 'X-Session-Token' = $staff.token }
-$adminHeaders = @{ 'X-Session-Token' = $admin.token }
-Write-Host ("[AUTH]   staff={0}({1})  admin={2}({3})" -f $staff.username, $staff.role, $admin.username, $admin.role)
+$cust  = Invoke-RestMethod -Method Post -Uri "$base/api/customer/login" -Body '{"phone":"0901234567","password":"123456"}' -ContentType 'application/json'
+$sh = @{ 'X-Session-Token' = $staff.token }
+$ah = @{ 'X-Session-Token' = $admin.token }
+$ch = @{ 'X-Session-Token' = $cust.token }
+Write-Host ("[LOGIN]  staff={0}  admin={1}  customer={2}" -f $staff.username, $admin.username, $cust.phone)
 
-# 2. Verify RBAC: STAFF calling Admin API must fail with 403
-$rbacBlocked = $false
-try {
-    Invoke-RestMethod -Method Post -Uri "$base/api/admin/cards/issue" -Headers $staffHeaders -Body '{"name":"Illegal","tier":0}' -ContentType 'application/json' | Out-Null
-} catch {
-    if ($_.Exception.Response.StatusCode.value__ -eq 403) { $rbacBlocked = $true }
-}
-if (-not $rbacBlocked) { throw 'RBAC thất bại: STAFF không bị chặn 403 khi gọi API Admin!' }
-Write-Host "[RBAC]   STAFF gọi /api/admin/cards/issue bị chặn 403 OK"
+# 3. Verify strict 3-role RBAC (403 Forbidden)
+$cBlockedStaff = $false; try { Invoke-RestMethod "$base/api/staff/overview" -Headers $ch | Out-Null } catch { if ($_.Exception.Response.StatusCode.value__ -eq 403) { $cBlockedStaff = $true } }
+$sBlockedAdmin = $false; try { Invoke-RestMethod "$base/api/admin/overview" -Headers $sh | Out-Null } catch { if ($_.Exception.Response.StatusCode.value__ -eq 403) { $sBlockedAdmin = $true } }
+$sBlockedLab   = $false; try { Invoke-RestMethod -Method Post -Uri "$base/api/lab/replay" -Headers $sh -Body '{}' -ContentType 'application/json' | Out-Null } catch { if ($_.Exception.Response.StatusCode.value__ -eq 403) { $sBlockedLab = $true } }
+if (-not ($cBlockedStaff -and $sBlockedAdmin -and $sBlockedLab)) { throw 'RBAC 403 check failed!' }
+Write-Host "[RBAC]   Customer->Staff 403, Staff->Admin 403, Staff->Lab 403 OK"
 
-# 3. Reset & Anti-mistake Top-Up flow
-$reset = Invoke-RestMethod -Method Post -Uri "$base/api/card/reset" -Headers $adminHeaders -ContentType 'application/json'
-Write-Host ("[RESET]  card={0}  balance={1}  points={2}  tx={3}" -f $reset.cardId.Substring(0,8), $reset.balance, $reset.points, $reset.transaction)
+# 4. Reset card & Staff Anti-Mistake Top-Up flow
+$reset = Invoke-RestMethod -Method Post -Uri "$base/api/card/reset" -Headers $ah -ContentType 'application/json'
+$challenge = Invoke-RestMethod -Method Post -Uri "$base/api/staff/topup/challenge" -Headers $sh -Body (@{ cardId=$reset.cardId; amount=40000; paymentMethod='CASH'; note='Smoke test' } | ConvertTo-Json) -ContentType 'application/json'
+$wrongBlocked = $false
+try { Invoke-RestMethod -Method Post -Uri "$base/api/staff/topup/confirm" -Headers $sh -Body (@{ challengeId=$challenge.challengeId; confirmCode='NAP-0000'; cardId=$reset.cardId; amount=40000 } | ConvertTo-Json) -ContentType 'application/json' | Out-Null } catch { $wrongBlocked = $true }
+if (-not $wrongBlocked) { throw 'Mã xác nhận sai vẫn được chấp nhận!' }
+$credit = Invoke-RestMethod -Method Post -Uri "$base/api/staff/topup/confirm" -Headers $sh -Body (@{ challengeId=$challenge.challengeId; confirmCode=$challenge.code; cardId=$reset.cardId; amount=40000 } | ConvertTo-Json) -ContentType 'application/json'
+$debit  = Invoke-RestMethod -Method Post -Uri "$base/api/card/debit" -Headers $sh -Body (@{ cardId=$reset.cardId; amount=15000; eligibleAmount=15000 } | ConvertTo-Json) -ContentType 'application/json'
+$redeem = Invoke-RestMethod -Method Post -Uri "$base/api/card/redeem" -Headers $sh -Body (@{ cardId=$reset.cardId; serviceId=1 } | ConvertTo-Json) -ContentType 'application/json'
+Write-Host ("[POS]    topup={0}  afterDebit={1}(pts={2})  afterRedeemPts={3}" -f $credit.balance, $debit.balance, $debit.points, $redeem.points)
 
-$ch = Invoke-RestMethod -Method Post -Uri "$base/api/staff/topup/challenge" -Headers $staffHeaders -Body (@{ cardId=$reset.cardId; amount=40000; paymentMethod='CASH'; note='Smoke test' } | ConvertTo-Json) -ContentType 'application/json'
-$wrongCodeBlocked = $false
-try {
-    Invoke-RestMethod -Method Post -Uri "$base/api/staff/topup/confirm" -Headers $staffHeaders -Body (@{ challengeId=$ch.challengeId; confirmCode='NAP-0000'; cardId=$reset.cardId; amount=40000 } | ConvertTo-Json) -ContentType 'application/json' | Out-Null
-} catch { $wrongCodeBlocked = $true }
-if (-not $wrongCodeBlocked) { throw 'Mã xác nhận sai vẫn được chấp nhận!' }
+# 5. Customer Booking + SePay + Lost Card + Admin Reissue Rebind check!
+$bk  = Invoke-RestMethod -Method Post -Uri "$base/api/customer/bookings" -Headers $ch -Body '{"serviceIds":[1,2],"stylist":"Stylist Linh Đan","appointmentTime":"Ngày mai · 14:00"}' -ContentType 'application/json'
+$ord = Invoke-RestMethod -Method Post -Uri "$base/api/customer/sepay/create" -Headers $ch -Body '{"amount":100000}' -ContentType 'application/json'
+$lost = Invoke-RestMethod -Method Post -Uri "$base/api/customer/report-lost" -Headers $ch -Body '{}' -ContentType 'application/json'
+$reissued = Invoke-RestMethod -Method Post -Uri "$base/api/admin/cards/reissue" -Headers $ah -Body (@{ cardId=$lost.cardId } | ConvertTo-Json) -ContentType 'application/json'
 
-$credit = Invoke-RestMethod -Method Post -Uri "$base/api/staff/topup/confirm" -Headers $staffHeaders -Body (@{ challengeId=$ch.challengeId; confirmCode=$ch.code; cardId=$reset.cardId; amount=40000 } | ConvertTo-Json) -ContentType 'application/json'
-Write-Host ("[TOPUP]  code={0}  balance={1}  points={2}" -f $ch.code, $credit.balance, $credit.points)
+# After reissue, SePay webhook for OLD pending order must credit the NEW reissued card!
+$wh = Invoke-RestMethod -Method Post -Uri "$base/api/webhooks/sepay" -Headers @{'Authorization'='Apikey sepay_demo_secret_key'} -Body (@{ id='SEPAY-E2E-1'; transferType='in'; transferAmount=100000; content="CK $($ord.orderCode)" } | ConvertTo-Json) -ContentType 'application/json'
+if (-not $wh.success -or $wh.balance -ne 125000) { throw "SePay sau cấp lại thẻ không cộng đúng số dư (expected 125000, got $($wh.balance))!" }
+$staffOv = Invoke-RestMethod "$base/api/staff/overview" -Headers $sh
+$reboundBk = $staffOv.bookings | Where-Object { $_.id -eq $bk.id } | Select-Object -First 1
+if ($reboundBk.cardId -ne $reissued.cardId) { throw 'Booking không tự cập nhật cardId mới sau khi cấp lại thẻ!' }
+Write-Host ("[SYNC]   Reissue->BookingRebind OK  SePayWebhook->NewCard bal={0}" -f $wh.balance)
 
-# 4. Debit & Redeem
-$debit = Invoke-RestMethod -Method Post -Uri "$base/api/card/debit" -Headers $staffHeaders -Body (@{ cardId=$reset.cardId; amount=15000; eligibleAmount=15000 } | ConvertTo-Json) -ContentType 'application/json'
-Write-Host ("[DEBIT]  balance={0}  points={1}" -f $debit.balance, $debit.points)
-$redeem = Invoke-RestMethod -Method Post -Uri "$base/api/card/redeem" -Headers $staffHeaders -Body (@{ cardId=$reset.cardId; serviceId=1 } | ConvertTo-Json) -ContentType 'application/json'
-Write-Host ("[REDEEM] balance={0}  points={1}" -f $redeem.balance, $redeem.points)
+# 6. Admin Security Lab (Replay, Tamper, Network Drop + Reconcile)
+$replay = Invoke-RestMethod -Method Post -Uri "$base/api/lab/replay" -Headers $ah -Body (@{ cardId=$reissued.cardId } | ConvertTo-Json) -ContentType 'application/json'
+$tamper = Invoke-RestMethod -Method Post -Uri "$base/api/lab/tamper" -Headers $ah -Body (@{ cardId=$reissued.cardId } | ConvertTo-Json) -ContentType 'application/json'
+$drop   = Invoke-RestMethod -Method Post -Uri "$base/api/lab/network-drop" -Headers $ah -Body (@{ cardId=$reissued.cardId; amount=10000 } | ConvertTo-Json) -ContentType 'application/json'
+$rec    = Invoke-RestMethod -Method Post -Uri "$base/api/lab/reconcile" -Headers $ah -Body (@{ cardId=$reissued.cardId } | ConvertTo-Json) -ContentType 'application/json'
+if (-not ($replay.passed -and $tamper.passed -and $rec.passed)) { throw 'Security Lab failed!' }
+Write-Host ("[LAB]    replay={0}  tamper={1}  reconcile={2}  bal={3}" -f $replay.statusWord, $tamper.statusWord, $rec.statusWord, $rec.card.balance)
 
-# 5. Security Lab: Replay, Tamper, Network Drop + Admin Reconcile
-$replay = Invoke-RestMethod -Method Post -Uri "$base/api/lab/replay" -Headers $staffHeaders -Body (@{ cardId=$reset.cardId } | ConvertTo-Json) -ContentType 'application/json'
-$tamper = Invoke-RestMethod -Method Post -Uri "$base/api/lab/tamper" -Headers $staffHeaders -Body (@{ cardId=$reset.cardId } | ConvertTo-Json) -ContentType 'application/json'
-if (-not $replay.passed -or -not $tamper.passed) { throw 'Security Lab Replay/Tamper failed!' }
-Write-Host ("[LAB]    replay={0}  tamper={1}" -f $replay.statusWord, $tamper.statusWord)
-
-$drop = Invoke-RestMethod -Method Post -Uri "$base/api/lab/network-drop" -Headers $staffHeaders -Body (@{ cardId=$reset.cardId; amount=10000 } | ConvertTo-Json) -ContentType 'application/json'
-$rec = Invoke-RestMethod -Method Post -Uri "$base/api/lab/reconcile" -Headers $adminHeaders -Body (@{ cardId=$reset.cardId } | ConvertTo-Json) -ContentType 'application/json'
-Write-Host ("[LAB]    drop={0}  reconcile={1}  balance={2}" -f $drop.statusWord, $rec.statusWord, $rec.card.balance)
-
-# 6. Admin Multi-card Issue & Re-issue
-$issued = Invoke-RestMethod -Method Post -Uri "$base/api/admin/cards/issue" -Headers $adminHeaders -Body '{"name":"Le Hoang Nam","tier":2,"limit":1000000,"pin":"654321"}' -ContentType 'application/json'
-Write-Host ("[ISSUE]  name={0}  tier={1}  card={2}" -f $issued.name, $issued.tier, $issued.cardId.Substring(0,8))
-
-$ov = Invoke-RestMethod "$base/api/database/overview"
-Write-Host ("[AUDIT]  cards={0}  txLogs={1}  staffTopups={2}" -f $ov.cards.Count, $ov.transactions.Count, $ov.stats.staffTopups.Count)
-Write-Host "`nAll E2E Smoke & RBAC tests PASS!" -ForegroundColor Green
+Write-Host "`nALL PRODUCTION RBAC, SYNC, SEPAY & LAB TESTS PASS!" -ForegroundColor Green

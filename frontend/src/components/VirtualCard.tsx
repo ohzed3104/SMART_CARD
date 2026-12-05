@@ -12,13 +12,21 @@ type Props = {
 export function VirtualCard({ card, tapping, photoVersion, onTap }: Props) {
   const tierClass = card?.revoked
     ? 'revoked'
-    : card?.pinLocked
+    : card?.reportedLost || card?.pinLocked
       ? 'locked'
       : card?.tier === 2
         ? 'diamond'
         : card?.tier === 1
           ? 'gold'
           : 'silver';
+
+  const statusBadge = card?.revoked
+    ? 'ĐÃ THU HỒI'
+    : card?.reportedLost
+      ? 'BÁO MẤT'
+      : card?.pinLocked
+        ? 'KHÓA PIN'
+        : TIER_SHORT[card?.tier ?? 0] || 'BẠC';
 
   return (
     <div className="card-visual-wrap">
@@ -33,22 +41,16 @@ export function VirtualCard({ card, tapping, photoVersion, onTap }: Props) {
             onTap();
           }
         }}
-        title={onTap ? 'Bấm trực tiếp vào thẻ để quẹt NFC' : undefined}
+        title={onTap ? 'Chạm vào thẻ để quẹt' : undefined}
       >
         <div className="card-scan-beam" />
         <div className="nfc-rings" />
 
         <div className="card-top">
           <div className="card-brand">
-            SALON<span>CARD</span>
+            Rosé <span>Salon</span>
           </div>
-          <span className="card-tier">
-            {card?.revoked
-              ? 'THU HỒI'
-              : card?.pinLocked
-                ? 'KHÓA PIN'
-                : TIER_SHORT[card?.tier ?? 0] || 'BẠC'}
-          </span>
+          <span className="card-tier">{statusBadge}</span>
         </div>
 
         <div className="card-mid">
@@ -66,20 +68,20 @@ export function VirtualCard({ card, tapping, photoVersion, onTap }: Props) {
               </div>
             )}
           </div>
-          <Wifi size={22} className="nfc-icon" />
+          <Wifi size={20} className="nfc-icon" />
         </div>
 
         <div className="card-number">
-          {card?.cardId?.match(/.{1,4}/g)?.join(' ') || '---- ---- ---- ----'}
+          {card?.cardId?.match(/.{1,4}/g)?.join(' ') || '•••• •••• •••• ••••'}
         </div>
 
         <div className="card-bottom">
           <div>
-            <small>Chủ thẻ</small>
-            <b>{card?.name || 'Đang chờ thẻ'}</b>
+            <small>Thành viên</small>
+            <b>{card?.name || 'Chưa chọn thẻ'}</b>
           </div>
           <div style={{ textAlign: 'right' }}>
-            <small>Số dư ví</small>
+            <small>Số dư thẻ</small>
             <b>{money.format(card?.balance ?? 0)} ₫</b>
           </div>
         </div>

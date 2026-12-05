@@ -1,5 +1,6 @@
 export type UserRole = 'STAFF' | 'ADMIN';
-export type PortalTab = 'pos' | 'admin' | 'lab' | 'audit';
+export type StaffTab = 'pos' | 'shift';
+export type AdminTab = 'dashboard' | 'customers' | 'reconcile' | 'technical';
 
 export type DemoAccount = {
   username: string;
@@ -42,6 +43,7 @@ export type ApduStep = {
 export type CardState = {
   cardId: string;
   customerId: string;
+  customerNum: number;
   name: string;
   tier: number;
   balance: number;
@@ -51,6 +53,7 @@ export type CardState = {
   personalized: boolean;
   pinLocked: boolean;
   revoked: boolean;
+  reportedLost: boolean;
   pinTriesRemaining: number;
   demoPinHint: string;
   hasPhoto: boolean;
@@ -69,6 +72,38 @@ export type TopupChallenge = {
   staffId: string;
   staffName: string;
   expiresAtEpoch: number;
+};
+
+export type BookingRecord = {
+  id: string;
+  customerNum: number;
+  cardId: string;
+  customerName: string;
+  services: SalonMenuItem[];
+  totalAmount: number;
+  eligibleAmount: number;
+  stylist: string;
+  appointmentTime: string;
+  status: 'CONFIRMED' | 'COMPLETED' | 'CANCELLED';
+  note: string;
+  createdAt: string;
+};
+
+export type SepayOrder = {
+  id: string;
+  orderCode: string;
+  customerNum: number;
+  cardId: string;
+  customerName: string;
+  amount: number;
+  status: 'PENDING' | 'PAID';
+  sepayTxId: string | null;
+  bankName: string;
+  bankAccount: string;
+  accountName: string;
+  qrUrl: string;
+  createdAt: string;
+  paidAt: string | null;
 };
 
 export type TxRecord = {
@@ -115,11 +150,22 @@ export type DashboardStats = {
   totalPoints: number;
   cashTopupTotal: number;
   transferTopupTotal: number;
+  sepayTopupTotal: number;
   debitTotal: number;
   staffTopups: StaffTopupSummary[];
 };
 
-export type OverviewPayload = {
+export type StaffOverviewPayload = {
+  connected: boolean;
+  card: CardState;
+  cards: CardState[];
+  services: ServiceItem[];
+  posMenu: SalonMenuItem[];
+  bookings: BookingRecord[];
+  shiftTransactions: TxRecord[];
+};
+
+export type AdminOverviewPayload = {
   connected: boolean;
   source: string;
   postgresConnected: boolean;
@@ -129,6 +175,8 @@ export type OverviewPayload = {
   posMenu: SalonMenuItem[];
   stats: DashboardStats;
   transactions: TxRecord[];
+  bookings: BookingRecord[];
+  sepayOrders: SepayOrder[];
 };
 
 export type SecurityLabResult = {
@@ -145,10 +193,8 @@ export type ToastItem = {
   message: string;
 };
 
-// Chuẩn 100% theo DAC_TA_JAVA_CARD.md (00 Bạc, 01 Vàng, 02 Kim Cương)
 export const TIER_LABELS = ['Hạng Bạc', 'Hạng Vàng', 'Hạng Kim Cương'] as const;
 export const TIER_SHORT = ['BẠC', 'VÀNG', 'KIM CƯƠNG'] as const;
-
 export const money = new Intl.NumberFormat('vi-VN');
 
 export function tierLabel(tier: number): string {

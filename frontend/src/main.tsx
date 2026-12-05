@@ -4,34 +4,45 @@ import {
   AlertTriangle,
   CheckCircle2,
   CreditCard,
-  FlaskConical,
-  Lock,
+  LayoutDashboard,
   LogOut,
+  Receipt,
+  Scissors,
   ShieldCheck,
-  Terminal,
+  Users,
   Wallet,
   Wifi,
 } from 'lucide-react';
-import { api, API_HOST, NetworkError, setAuthToken } from './api';
-import { AdminPortalPage } from './pages/AdminPortalPage';
-import { AuditLogPage } from './pages/AuditLogPage';
+import { api, NetworkError, setAuthToken } from './api';
+import { AdminCustomersPage } from './pages/AdminCustomersPage';
+import { AdminDashboardPage } from './pages/AdminDashboardPage';
+import { AdminReconcilePage } from './pages/AdminReconcilePage';
+import { AdminTechnicalPage } from './pages/AdminTechnicalPage';
 import { LoginPage } from './pages/LoginPage';
-import { SecurityLabPage } from './pages/SecurityLabPage';
 import { StaffPosPage } from './pages/StaffPosPage';
-import { money, OverviewPayload, PortalTab, SessionInfo, ToastItem } from './types';
+import {
+  AdminOverviewPayload,
+  AdminTab,
+  money,
+  SessionInfo,
+  StaffOverviewPayload,
+  StaffTab,
+  ToastItem,
+} from './types';
 import { playNfcBeep } from './utils/sound';
 import './style.css';
 
 function App() {
   const [session, setSession] = useState<SessionInfo | null>(null);
-  const [tab, setTab] = useState<PortalTab>('pos');
-  const [overview, setOverview] = useState<OverviewPayload | null>(null);
-  const [selectedCardId, setSelectedCardId] = useState<string>('');
+  const [staffTab, setStaffTab] = useState<StaffTab>('pos');
+  const [adminTab, setAdminTab] = useState<AdminTab>('dashboard');
+  const [staffData, setStaffData] = useState<StaffOverviewPayload | null>(null);
+  const [adminData, setAdminData] = useState<AdminOverviewPayload | null>(null);
+  const [selectedCardId, setSelectedCardId] = useState('');
   const [online, setOnline] = useState(true);
   const [tapping, setTapping] = useState(false);
   const [soundOn, setSoundOn] = useState(true);
   const [photoVersion, setPhotoVersion] = useState(1);
-  const [selectedLogId, setSelectedLogId] = useState<number | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const toastSeq = useRef(1);
@@ -42,87 +53,88 @@ function App() {
     setToasts((prev) => [{ id, tone, message }, ...prev].slice(0, 4));
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+    }, 4200);
   }, []);
 
   const dismissToast = (id: number) => setToasts((prev) => prev.filter((t) => t.id !== id));
 
-  const fetchOverview = useCallback(
-    async (cardIdOverride?: string) => {
+  const fetchData = useCallback(
+    async (cardIdOverride?: string, activeSession?: SessionInfo | null) => {
+      const s = activeSession ?? session;
+      if (!s) return;
       const target = cardIdOverride ?? selectedCardId;
-      const query = target ? `?cardId=${encodeURIComponent(target)}` : '';
+      const q = target ? `?cardId=${encodeURIComponent(target)}` : '';
       try {
-        const data = await api<OverviewPayload>(`/api/database/overview${query}`);
-        setOverview(data);
-        setOnline(true);
-        if (!target && data.card?.cardId) {
-          setSelectedCardId(data.card.cardId);
+        if (s.role === 'ADMIN') {
+          const data = await api<AdminOverviewPayload>(`/api/admin/overview${q}`);
+          setAdminData(data);
+          setOnline(true);
+          if (!target && data.card?.cardId) setSelectedCardId(data.card.cardId);
+        } else {
+          const data = await api<StaffOverviewPayload>(`/api/staff/overview${q}`);
+          setStaffData(data);
+          setOnline(true);
+          if (!target && data.card?.cardId) setSelectedCardId(data.card.cardId);
         }
       } catch (e) {
         if (e instanceof NetworkError) setOnline(false);
         throw e;
       }
     },
-    [selectedCardId]
+    [session, selectedCardId]
   );
 
   const handleLogin = (nextSession: SessionInfo) => {
     setAuthToken(nextSession.token);
     setSession(nextSession);
-    setTab(nextSession.role === 'ADMIN' ? 'admin' : 'pos');
-    pushToast('ok', `Xin chào ${nextSession.fullName} (${nextSession.role})`);
+    setStaffData(null);
+    setAdminData(null);
+    setStaffTab('pos');
+    setAdminTab('dashboard');
+    pushToast('ok', `Xin chào ${nextSession.fullName}!`);
   };
 
   const handleLogout = async () => {
     await api('/api/auth/logout', 'POST').catch(() => {});
     setAuthToken('');
     setSession(null);
-    setOverview(null);
+    setStaffData(null);
+    setAdminData(null);
   };
 
   useEffect(() => {
     if (!session) return;
-    fetchOverview().catch((e) => {
-      pushToast('err', e instanceof Error ? e.message : 'Không tải được dữ liệu thẻ');
+    fetchData(undefined, session).catch((e) => {
+      pushToast('err', e instanceof Error ? e.message : 'Không tải được dữ liệu');
     });
     return () => {
       if (tapTimer.current) window.clearTimeout(tapTimer.current);
     };
-  }, [session, fetchOverview, pushToast]);
+  }, [session, fetchData, pushToast]);
 
   const handleSelectCard = (cardId: string) => {
     setSelectedCardId(cardId);
-    void fetchOverview(cardId);
+    void fetchData(cardId);
   };
 
   const handleTapCard = async () => {
     if (tapping) return;
     setTapping(true);
-    const t0 = performance.now();
     try {
-      const tapped = await api<OverviewPayload['card']>('/api/card/tap', 'POST', {
-        cardId: selectedCardId || overview?.card.cardId,
+      const tapped = await api<StaffOverviewPayload['card']>('/api/card/tap', 'POST', {
+        cardId: selectedCardId || staffData?.card.cardId || adminData?.card.cardId,
       });
       playNfcBeep('ok', soundOn);
-      const ms = Math.max(1, Math.round(performance.now() - t0));
-      pushToast(
-        'info',
-        `Quẹt thẻ NFC (${ms}ms) · ${tapped.name} · Số dư ${money.format(tapped.balance)} ₫ · ${tapped.points} điểm`
-      );
-      await fetchOverview(tapped.cardId);
+      pushToast('info', `Đã quẹt thẻ ${tapped.name} · Số dư ${money.format(tapped.balance)} ₫ · ${tapped.points} điểm`);
+      await fetchData(tapped.cardId);
     } catch (e) {
       playNfcBeep('err', soundOn);
       if (e instanceof NetworkError) setOnline(false);
-      pushToast('err', e instanceof Error ? e.message : 'Đọc thẻ NFC thất bại');
+      pushToast('err', e instanceof Error ? e.message : 'Không đọc được thẻ');
     } finally {
       if (tapTimer.current) window.clearTimeout(tapTimer.current);
-      tapTimer.current = window.setTimeout(() => setTapping(false), 680);
+      tapTimer.current = window.setTimeout(() => setTapping(false), 650);
     }
-  };
-
-  const openLogDetail = (id: number) => {
-    setSelectedLogId(id);
-    setTab('audit');
   };
 
   if (!session) {
@@ -135,8 +147,7 @@ function App() {
   }
 
   const isAdmin = session.role === 'ADMIN';
-  const activeCard = overview?.card ?? null;
-  const allCards = overview?.cards ?? [];
+  const lostCount = (adminData?.cards ?? []).filter((c) => c.reportedLost && !c.revoked).length;
 
   return (
     <div className="shell">
@@ -145,183 +156,194 @@ function App() {
       <aside>
         <div className="brand">
           <div className="logo">
-            <CreditCard size={20} />
+            <Scissors size={20} />
           </div>
           <div>
-            <b>Salon Card</b>
-            <small>Virtual Java Card Suite</small>
+            <b>Rosé Salon</b>
+            <small>{isAdmin ? 'Cổng Quản trị' : 'Quầy Thu ngân'}</small>
           </div>
         </div>
 
         <div className="user-chip">
           <div>
             <b>{session.fullName}</b>
-            <small className="mono">
-              {session.username} · {session.role}
-            </small>
+            <small>{isAdmin ? 'Quản trị viên' : 'Nhân viên thu ngân'}</small>
           </div>
           <button
             type="button"
             className="btn btn-ghost btn-sm"
             onClick={() => void handleLogout()}
-            title="Đăng xuất / Đổi vai trò"
+            title="Đăng xuất"
           >
             <LogOut size={14} />
           </button>
         </div>
 
-        <nav aria-label="Phân hệ chính">
-          <button
-            type="button"
-            className={`nav-item ${tab === 'pos' ? 'active' : ''}`}
-            onClick={() => setTab('pos')}
-          >
-            <Wallet size={17} />
-            <span>Cổng Nhân viên POS</span>
-          </button>
+        {/* STAFF ONLY SEES 2 CASHIER ITEMS — ZERO ADMIN / ZERO LOG / ZERO DEMO */}
+        {!isAdmin ? (
+          <nav aria-label="Menu thu ngân">
+            <span className="nav-section">Bán hàng</span>
+            <button
+              type="button"
+              className={`nav-item ${staffTab === 'pos' ? 'active' : ''}`}
+              onClick={() => setStaffTab('pos')}
+            >
+              <Wallet size={17} />
+              <span>Quầy thu ngân</span>
+            </button>
+            <button
+              type="button"
+              className={`nav-item ${staffTab === 'shift' ? 'active' : ''}`}
+              onClick={() => setStaffTab('shift')}
+            >
+              <Receipt size={17} />
+              <span>Lịch sử ca làm việc</span>
+            </button>
+          </nav>
+        ) : (
+          /* ADMIN SEES 4 CLEAN SEPARATED SECTIONS */
+          <nav aria-label="Menu quản trị">
+            <span className="nav-section">Quản lý Salon</span>
+            <button
+              type="button"
+              className={`nav-item ${adminTab === 'dashboard' ? 'active' : ''}`}
+              onClick={() => setAdminTab('dashboard')}
+            >
+              <LayoutDashboard size={17} />
+              <span>Tổng quan</span>
+            </button>
+            <button
+              type="button"
+              className={`nav-item ${adminTab === 'customers' ? 'active' : ''}`}
+              onClick={() => setAdminTab('customers')}
+            >
+              <Users size={17} />
+              <span>Khách hàng &amp; Thẻ</span>
+              {lostCount > 0 && <span className="nav-badge">{lostCount}</span>}
+            </button>
+            <button
+              type="button"
+              className={`nav-item ${adminTab === 'reconcile' ? 'active' : ''}`}
+              onClick={() => setAdminTab('reconcile')}
+            >
+              <CreditCard size={17} />
+              <span>Đối soát &amp; SePay</span>
+            </button>
 
-          <button
-            type="button"
-            className={`nav-item ${tab === 'admin' ? 'active' : ''}`}
-            disabled={!isAdmin}
-            title={!isAdmin ? 'Chỉ tài khoản Quản trị viên (ADMIN) mới được truy cập' : undefined}
-            onClick={() => setTab('admin')}
-          >
-            {isAdmin ? <ShieldCheck size={17} /> : <Lock size={17} />}
-            <span>Cổng Quản trị Admin</span>
-            {!isAdmin && <span className="nav-badge">ADMIN</span>}
-          </button>
+            <span className="nav-section" style={{ marginTop: 10 }}>
+              Hệ thống
+            </span>
+            <button
+              type="button"
+              className={`nav-item ${adminTab === 'technical' ? 'active' : ''}`}
+              onClick={() => setAdminTab('technical')}
+            >
+              <ShieldCheck size={17} />
+              <span>Kỹ thuật &amp; Bảo mật</span>
+            </button>
+          </nav>
+        )}
 
-          <button
-            type="button"
-            className={`nav-item ${tab === 'lab' ? 'active' : ''}`}
-            onClick={() => setTab('lab')}
-          >
-            <FlaskConical size={17} />
-            <span>Phòng Lab Bảo mật</span>
-          </button>
-
-          <button
-            type="button"
-            className={`nav-item ${tab === 'audit' ? 'active' : ''}`}
-            onClick={() => setTab('audit')}
-          >
-            <Terminal size={17} />
-            <span>Sổ Audit & APDU</span>
-            <span className="nav-badge">{overview?.transactions.length ?? 0}</span>
-          </button>
-        </nav>
-
-        <div className="side-card">
-          <div className={`side-status ${online ? '' : 'offline'}`}>
-            <span className={`dot ${online ? '' : 'bad'}`} />
-            {online ? 'jCardSim Online' : 'Backend Offline'}
-          </div>
-          <small className="mono">{API_HOST}</small>
-          <small>{overview?.source || 'Đang kết nối…'}</small>
+        <div className="side-foot">
+          <span className={`dot ${online ? '' : 'bad'}`} />
+          <span>{online ? 'Đầu đọc thẻ sẵn sàng' : 'Mất kết nối máy chủ'}</span>
         </div>
       </aside>
 
       <main>
         <header className="page-header">
           <div>
-            <span className="eyebrow">
-              {tab === 'pos'
-                ? 'PORTAL 1 · STAFF POS'
-                : tab === 'admin'
-                  ? 'PORTAL 2 · ADMIN MANAGEMENT'
-                  : tab === 'lab'
-                    ? 'PORTAL 3 · NFC & SECURITY LAB'
-                    : 'PORTAL 4 · AUDIT & APDU TRACE'}
-            </span>
             <h1>
-              {tab === 'pos'
-                ? 'Quầy giao dịch nhân viên (POS)'
-                : tab === 'admin'
-                  ? 'Trung tâm quản trị & đối soát Admin'
-                  : tab === 'lab'
-                    ? 'Phòng Lab Quẹt thẻ NFC & Tấn công Bảo mật'
-                    : 'Nhật ký Audit & Trình soi APDU Hex'}
+              {!isAdmin
+                ? staffTab === 'pos'
+                  ? 'Quầy thu ngân'
+                  : 'Lịch sử ca làm việc'
+                : adminTab === 'dashboard'
+                  ? 'Tổng quan hoạt động Salon'
+                  : adminTab === 'customers'
+                    ? 'Khách hàng & Thẻ thành viên'
+                    : adminTab === 'reconcile'
+                      ? 'Đối soát thu ngân & SePay'
+                      : 'Kỹ thuật thẻ & Kiểm thử bảo mật'}
             </h1>
             <p>
-              {tab === 'pos'
-                ? 'Nạp tiền có mã xác nhận chống nhầm lẫn, thanh toán dịch vụ Salon tích điểm, đổi điểm và PIN Pad ảo.'
-                : tab === 'admin'
-                  ? 'Quản lý đa thẻ ảo, phát hành/cấp lại thẻ, upload ảnh khách hàng, mở khóa PIN và đối soát thu tiền nhân viên.'
-                  : tab === 'lab'
-                    ? 'Biểu diễn trực tiếp phòng thủ Replay Attack, Tamper/MITM, đứt mạng .pending và khóa PIN 3 lần sai.'
-                    : 'Theo dõi toàn bộ lịch sử thao tác, mã phiếu nạp tiền và từng khung lệnh APDU truyền xuống SalonApplet.'}
+              {!isAdmin
+                ? staffTab === 'pos'
+                  ? 'Quẹt thẻ thành viên, thanh toán hóa đơn dịch vụ, nạp tiền và đổi quà cho khách.'
+                  : 'Theo dõi các hóa đơn và phiếu nạp bạn đã thực hiện trong ca.'
+                : adminTab === 'dashboard'
+                  ? 'Theo dõi tổng số dư thẻ, doanh thu dịch vụ, thu ngân và lịch hẹn hôm nay.'
+                  : adminTab === 'customers'
+                    ? 'Quản lý danh sách thành viên, phát hành thẻ mới, nâng hạng và xử lý thẻ mất.'
+                    : adminTab === 'reconcile'
+                      ? 'Kiểm kê tiền nạp tại quầy theo từng thu ngân và theo dõi đơn nạp tự động SePay.'
+                      : 'Kiểm tra chi tiết khung lệnh APDU, kết nối PostgreSQL và mô phỏng an toàn thẻ.'}
             </p>
-          </div>
-          <div className="header-actions">
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void handleLogout()}>
-              <LogOut size={14} /> Đổi vai trò ({session.role})
-            </button>
           </div>
         </header>
 
-        {tab === 'pos' && (
+        {!isAdmin && (
           <StaffPosPage
-            card={activeCard}
-            cards={allCards}
-            services={overview?.services ?? []}
-            posMenu={overview?.posMenu ?? []}
-            transactions={overview?.transactions ?? []}
+            activeTab={staffTab}
+            card={staffData?.card ?? null}
+            cards={staffData?.cards ?? []}
+            services={staffData?.services ?? []}
+            posMenu={staffData?.posMenu ?? []}
+            bookings={staffData?.bookings ?? []}
+            shiftTransactions={staffData?.shiftTransactions ?? []}
             tapping={tapping}
-            submitting={false}
             soundOn={soundOn}
             photoVersion={photoVersion}
             onToggleSound={() => setSoundOn((s) => !s)}
             onSelectCard={handleSelectCard}
             onTap={() => void handleTapCard()}
-            onRefresh={() => fetchOverview()}
+            onRefresh={() => fetchData()}
             onToast={pushToast}
-            onOpenLog={openLogDetail}
           />
         )}
 
-        {tab === 'admin' && isAdmin && (
-          <AdminPortalPage
-            card={activeCard}
-            cards={allCards}
-            stats={overview?.stats ?? null}
-            transactions={overview?.transactions ?? []}
-            postgresConnected={Boolean(overview?.postgresConnected)}
-            mirrorSource={overview?.source || 'In-Memory'}
+        {isAdmin && adminTab === 'dashboard' && (
+          <AdminDashboardPage
+            stats={adminData?.stats ?? null}
+            bookings={adminData?.bookings ?? []}
+            transactions={adminData?.transactions ?? []}
+            onGoCustomers={() => setAdminTab('customers')}
+            onGoReconcile={() => setAdminTab('reconcile')}
+          />
+        )}
+
+        {isAdmin && adminTab === 'customers' && (
+          <AdminCustomersPage
+            card={adminData?.card ?? null}
+            cards={adminData?.cards ?? []}
             photoVersion={photoVersion}
             onSelectCard={handleSelectCard}
             onPhotoUpdated={() => setPhotoVersion((v) => v + 1)}
-            onRefresh={() => fetchOverview()}
+            onRefresh={() => fetchData()}
             onToast={pushToast}
           />
         )}
 
-        {tab === 'lab' && (
-          <SecurityLabPage
-            session={session}
-            card={activeCard}
-            cards={allCards}
-            tapping={tapping}
-            photoVersion={photoVersion}
+        {isAdmin && adminTab === 'reconcile' && (
+          <AdminReconcilePage
+            stats={adminData?.stats ?? null}
+            transactions={adminData?.transactions ?? []}
+            sepayOrders={adminData?.sepayOrders ?? []}
+            onRefresh={() => fetchData()}
+            onToast={pushToast}
+          />
+        )}
+
+        {isAdmin && adminTab === 'technical' && (
+          <AdminTechnicalPage
+            card={adminData?.card ?? null}
+            cards={adminData?.cards ?? []}
+            transactions={adminData?.transactions ?? []}
+            postgresConnected={Boolean(adminData?.postgresConnected)}
+            mirrorSource={adminData?.source || 'In-Memory'}
             onSelectCard={handleSelectCard}
-            onTap={() => void handleTapCard()}
-            onRefresh={() => fetchOverview()}
+            onRefresh={() => fetchData()}
             onToast={pushToast}
-          />
-        )}
-
-        {tab === 'audit' && (
-          <AuditLogPage
-            online={online}
-            source={overview?.source || 'In-Memory'}
-            transactions={overview?.transactions ?? []}
-            selectedLogId={selectedLogId}
-            onSelectLog={setSelectedLogId}
-            onRefresh={() => {
-              fetchOverview()
-                .then(() => pushToast('info', 'Đã làm mới sổ Audit & APDU.'))
-                .catch(() => pushToast('err', 'Không thể làm mới dữ liệu.'));
-            }}
           />
         )}
       </main>
@@ -335,11 +357,11 @@ function ToastStack({ toasts, onDismiss }: { toasts: ToastItem[]; onDismiss: (id
       {toasts.map((t) => (
         <div key={t.id} className={`toast ${t.tone}`}>
           {t.tone === 'ok' ? (
-            <CheckCircle2 size={17} />
+            <CheckCircle2 size={17} color="#0f9d58" />
           ) : t.tone === 'err' ? (
-            <AlertTriangle size={17} />
+            <AlertTriangle size={17} color="#dc2626" />
           ) : (
-            <Wifi size={17} />
+            <Wifi size={17} color="#d6336c" />
           )}
           <span>{t.message}</span>
           <button type="button" className="toast-close" onClick={() => onDismiss(t.id)} aria-label="Đóng">

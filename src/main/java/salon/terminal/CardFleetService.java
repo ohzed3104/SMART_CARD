@@ -57,6 +57,8 @@ final class CardFleetService {
             new SalonMenuItem(5, "Tinh dầu dưỡng (Hàng bán lẻ - KM)", 150_000, false)
     );
 
+    private final Simulator sharedSimulator = new Simulator();
+    private final AtomicInteger aidSeq = new AtomicInteger(1);
     private final Map<String, CardSlot> fleet = new LinkedHashMap<>();
     private final Deque<TxRecord> history = new ArrayDeque<>();
     private final AtomicInteger logSeq = new AtomicInteger(1);
@@ -73,10 +75,10 @@ final class CardFleetService {
 
     private static final class CardSlot {
         final String cardId;
+        final byte[] aidBytes;
         final long customerNum;
         final String customerIdHex;
         final int limit;
-        Simulator simulator;
         SecureCard card;
         String currentPin = DEFAULT_USER_PIN;
         String name;
@@ -87,19 +89,34 @@ final class CardFleetService {
         boolean personalized;
         boolean pinLocked;
         boolean revoked;
+        boolean reportedLost;
         int pinTriesRemaining = 3;
         String photoPath;
         boolean hasPendingTx;
         int pendingAmount;
 
-        CardSlot(String cardId, long customerNum, String name, int tier, int limit) {
+        CardSlot(String cardId, byte[] aidBytes, long customerNum, String name, int tier, int limit) {
             this.cardId = cardId;
+            this.aidBytes = aidBytes;
             this.customerNum = customerNum;
             this.customerIdHex = String.format("%016x", customerNum);
             this.name = name;
             this.tier = tier;
             this.limit = limit;
         }
+    }
+
+    private byte[] nextAidBytes() {
+        int seq = aidSeq.getAndIncrement();
+        byte[] aid = new byte[SecureCard.AID.length + 2];
+        System.arraycopy(SecureCard.AID, 0, aid, 0, SecureCard.AID.length);
+        aid[SecureCard.AID.length] = (byte) ((seq >> 8) & 0xFF);
+        aid[SecureCard.AID.length + 1] = (byte) (seq & 0xFF);
+        return aid;
+    }
+
+    private void selectSlot(CardSlot slot) throws Exception {
+        slot.card = new SecureCard(tracingTransport(sharedSimulator), slot.aidBytes);
     }
 
     private SecureCard.Transport tracingTransport(Simulator sim) {
@@ -140,28 +157,47 @@ final class CardFleetService {
     }
 
     private void seedSecondaryCard(CardSlot slot) throws Exception {
+        long start1 = System.nanoTime();
         beginTrace();
         slot.card.authenticate(1, ROOT);
         verifyPinInternal(slot, slot.currentPin);
         long tx1 = readStatusTx(slot) + 1;
         slot.card.command(0x31, ByteBuffer.allocate(12).putLong(tx1).putInt(150_000).array()).requireSuccess();
+        readStateOnOpenSession(slot);
+        record(slot, "CREDIT", "TERMINAL", "0x31", "Nạp tiền khởi tạo (Tiền mặt · Mã NAP-INIT)", 150_000, null,
+                0, 150_000, 0, 0, true, 0x9000, elapsed(start1),
+                "staff01", "Thu ngân Lan (Quầy 1)", "NAP-INIT", "CASH", "Dữ liệu mẫu khởi tạo");
+        postgres.mirrorTransaction(slot.cardId, tx1, 0x31, 150_000, 0, 0x9000);
+
+        long start2 = System.nanoTime();
+        beginTrace();
         long tx2 = readStatusTx(slot) + 1;
         slot.card.command(0x32, ByteBuffer.allocate(16).putLong(tx2).putInt(25_000).putInt(25_000).array()).requireSuccess();
         readStateOnOpenSession(slot);
+        record(slot, "DEBIT", "TERMINAL", "0x32", "Thanh toán mẫu khởi tạo", 25_000, 25_000,
+                150_000, 125_000, 0, 2, true, 0x9000, elapsed(start2),
+                "staff01", "Thu ngân Lan (Quầy 1)", null, null, "Dữ liệu mẫu khởi tạo");
         postgres.mirrorCard(slot.customerNum, slot.cardId, slot.name, slot.tier, slot.photoPath);
+        postgres.mirrorTransaction(slot.cardId, tx2, 0x32, 25_000, 2, 0x9000);
+    }
+
+    synchronized void syncAllToPostgres() {
+        for (CardSlot slot : fleet.values()) {
+            postgres.mirrorCard(slot.customerNum, slot.cardId, slot.name, slot.tier, slot.photoPath);
+        }
     }
 
     private CardSlot initSlot(
             String cardIdHex, long customerNum, String fullName, int tier, int limit, String finalPin
     ) throws Exception {
-        CardSlot slot = new CardSlot(cardIdHex, customerNum, fullName, tier, limit);
-        slot.simulator = new Simulator();
-        AID aid = new AID(SecureCard.AID, (short) 0, (byte) SecureCard.AID.length);
+        byte[] aidBytes = nextAidBytes();
+        CardSlot slot = new CardSlot(cardIdHex, aidBytes, customerNum, fullName, tier, limit);
+        AID aid = new AID(aidBytes, (short) 0, (byte) aidBytes.length);
         byte[] install = ByteBuffer.allocate(19).put((byte) 0).put((byte) 0).put((byte) 16).put(BOOTSTRAP).array();
-        slot.simulator.installApplet(aid, SalonApplet.class, install, (short) 0, (byte) install.length);
+        sharedSimulator.installApplet(aid, SalonApplet.class, install, (short) 0, (byte) install.length);
 
         byte[] cardIdBytes = HEX.parseHex(cardIdHex);
-        slot.card = new SecureCard(tracingTransport(slot.simulator));
+        selectSlot(slot);
         slot.card.authenticate(0, BOOTSTRAP);
         ByteBuffer cfg = ByteBuffer.allocate(54 + 6 * CATALOG.size())
                 .put(cardIdBytes).put((byte) 1)
@@ -175,21 +211,21 @@ final class CardFleetService {
         slot.card.command(0x1F, cfg.array()).requireSuccess();
         slot.personalized = true;
 
-        slot.card = new SecureCard(tracingTransport(slot.simulator));
+        selectSlot(slot);
         slot.card.authenticate(2, ADMIN_ROOT);
         byte[] nameBytes = fullName.getBytes(StandardCharsets.UTF_8);
         byte[] profile = ByteBuffer.allocate(15 + nameBytes.length).putLong(customerNum).put((byte) nameBytes.length)
                 .put(nameBytes).put(TEMP_PIN).array();
         slot.card.command(0x20, profile).requireSuccess();
 
-        slot.card = new SecureCard(tracingTransport(slot.simulator));
+        selectSlot(slot);
         slot.card.authenticate(1, ROOT);
         slot.card.command(0x12, TEMP_PIN).requireSuccess();
         slot.currentPin = finalPin;
         slot.card.command(0x13, finalPin.getBytes(StandardCharsets.US_ASCII)).requireSuccess();
 
         if (tier > 0) {
-            slot.card = new SecureCard(tracingTransport(slot.simulator));
+            selectSlot(slot);
             slot.card.authenticate(2, ADMIN_ROOT);
             verifyPinInternal(slot, slot.currentPin);
             byte[] upd = ByteBuffer.allocate(nameBytes.length + 2).put((byte) nameBytes.length)
@@ -200,6 +236,7 @@ final class CardFleetService {
         slot.pinLocked = false;
         slot.pinTriesRemaining = 3;
         slot.revoked = false;
+        slot.reportedLost = false;
         slot.photoPath = detectExistingPhoto(slot.customerIdHex);
         readStateInternal(slot, true);
         fleet.put(cardIdHex, slot);
@@ -322,9 +359,15 @@ final class CardFleetService {
             record(slot, "TAP", "TERMINAL", "0xA4", "Quẹt thẻ đã bị thu hồi (REVOKED)", null, null,
                     slot.lastBalance, slot.lastBalance, slot.lastPoints, slot.lastPoints, false, 0x6985, elapsed(start),
                     actorId, actorName, null, null, null);
-            throw new IOException("Thẻ này đã bị thu hồi sau khi cấp lại thẻ mới (REVOKED)");
+            throw new IOException("Thẻ này đã bị thu hồi sau khi cấp lại thẻ mới");
         }
-        slot.card = new SecureCard(tracingTransport(slot.simulator));
+        if (slot.reportedLost) {
+            record(slot, "TAP", "TERMINAL", "0xA4", "Quẹt thẻ đang bị khách báo mất (tạm khóa)", null, null,
+                    slot.lastBalance, slot.lastBalance, slot.lastPoints, slot.lastPoints, false, 0x6985, elapsed(start),
+                    actorId, actorName, null, null, null);
+            throw new IOException("Thẻ này đang bị khách báo mất và tạm khóa. Vui lòng liên hệ Quản trị viên để cấp lại thẻ.");
+        }
+        selectSlot(slot);
         CardState current = readStateInternal(slot, true);
         record(slot, "TAP", slot.pinLocked ? "ADMIN" : "TERMINAL", "0x30",
                 "Quẹt thẻ NFC — đọc hồ sơ & trạng thái ví", null, null,
@@ -345,6 +388,7 @@ final class CardFleetService {
         beginTrace();
         int balBefore = slot.lastBalance;
         int ptsBefore = slot.lastPoints;
+        selectSlot(slot);
         slot.card.authenticate(1, ROOT);
         verifyPinWithInput(slot, pinOverride, "CREDIT", "Nạp tiền", amount, null, start, actorId, actorName, receiptCode, paymentMethod, note);
         long nextTx = readStatusTx(slot) + 1;
@@ -383,6 +427,7 @@ final class CardFleetService {
         beginTrace();
         int balBefore = slot.lastBalance;
         int ptsBefore = slot.lastPoints;
+        selectSlot(slot);
         slot.card.authenticate(1, ROOT);
         verifyPinWithInput(slot, pinOverride, "DEBIT", "Thanh toán", amount, eligible, start, actorId, actorName, null, null, note);
         long nextTx = readStatusTx(slot) + 1;
@@ -419,6 +464,7 @@ final class CardFleetService {
         beginTrace();
         int balBefore = slot.lastBalance;
         int ptsBefore = slot.lastPoints;
+        selectSlot(slot);
         slot.card.authenticate(1, ROOT);
         verifyPinWithInput(slot, pinOverride, "REDEEM", "Đổi điểm", null, null, start, actorId, actorName, null, null, null);
         long nextTx = readStatusTx(slot) + 1;
@@ -444,6 +490,7 @@ final class CardFleetService {
         validatePinFormat(pin);
         long start = System.nanoTime();
         beginTrace();
+        selectSlot(slot);
         slot.card.authenticate(1, ROOT);
         SecureCard.Reply reply = slot.card.command(0x12, pin.getBytes(StandardCharsets.US_ASCII));
         if (reply.status() == SecureCard.OK) {
@@ -477,6 +524,7 @@ final class CardFleetService {
         if (slot.pinLocked) throw new IOException("Thẻ đang bị khóa PIN. Hãy mở khóa tại Cổng Admin trước.");
         long start = System.nanoTime();
         beginTrace();
+        selectSlot(slot);
         slot.card.authenticate(1, ROOT);
         verifyPinWithInput(slot, oldPin, "CHANGE_PIN", "Đổi mã PIN", null, null, start, actorId, actorName, null, null, null);
         SecureCard.Reply reply = slot.card.command(0x13, newPin.getBytes(StandardCharsets.US_ASCII));
@@ -506,6 +554,7 @@ final class CardFleetService {
         if (slot.pinLocked) throw new IOException("Thẻ đang bị khóa PIN. Hãy mở khóa trước khi cập nhật hồ sơ.");
         long start = System.nanoTime();
         beginTrace();
+        selectSlot(slot);
         slot.card.authenticate(2, ADMIN_ROOT);
         verifyPinWithInput(slot, null, "UPDATE_PROFILE", "Cập nhật hồ sơ", null, null, start, actorId, actorName, null, null, null);
         byte[] payload = ByteBuffer.allocate(nameBytes.length + 2)
@@ -578,6 +627,7 @@ final class CardFleetService {
         if (slot.pinLocked) return readStateInternal(slot, false);
         long start = System.nanoTime();
         beginTrace();
+        selectSlot(slot);
         slot.card.authenticate(1, ROOT);
         for (int i = 0; i < 3; i++) {
             SecureCard.Reply r = slot.card.command(0x12, WRONG_PIN);
@@ -602,6 +652,7 @@ final class CardFleetService {
         if (!slot.pinLocked) throw new IOException("PIN hiện đang hoạt động bình thường (chưa bị khóa).");
         long start = System.nanoTime();
         beginTrace();
+        selectSlot(slot);
         slot.card.authenticate(2, ADMIN_ROOT);
         slot.card.command(0x14, TEMP_PIN).requireSuccess();
         slot.card.authenticate(1, ROOT);
@@ -627,6 +678,7 @@ final class CardFleetService {
         beginTrace();
         int balBefore = slot.lastBalance;
         int ptsBefore = slot.lastPoints;
+        selectSlot(slot);
         slot.card.authenticate(1, ROOT);
         verifyPinWithInput(slot, null, "RETRY_DEMO", "Thử chống trừ trùng", amount, amount, start, actorId, actorName, null, null, null);
         long txId = readStatusTx(slot) + 1;
@@ -655,12 +707,12 @@ final class CardFleetService {
         long start = System.nanoTime();
         beginTrace();
         CommandAPDU[] captured = new CommandAPDU[1];
-        SecureCard.Transport base = tracingTransport(slot.simulator);
+        SecureCard.Transport base = tracingTransport(sharedSimulator);
         SecureCard.Transport sniffing = cmd -> {
             if (cmd.getINS() == 0x12) captured[0] = cmd;
             return base.send(cmd);
         };
-        SecureCard temp = new SecureCard(sniffing);
+        SecureCard temp = new SecureCard(sniffing, slot.aidBytes);
         temp.authenticate(1, ROOT);
         temp.command(0x12, slot.currentPin.getBytes(StandardCharsets.US_ASCII)).requireSuccess();
         // Replay exact same frame
@@ -684,12 +736,12 @@ final class CardFleetService {
         long start = System.nanoTime();
         beginTrace();
         CommandAPDU[] captured = new CommandAPDU[1];
-        SecureCard.Transport base = tracingTransport(slot.simulator);
+        SecureCard.Transport base = tracingTransport(sharedSimulator);
         SecureCard.Transport sniffing = cmd -> {
             if (cmd.getINS() == 0x12) captured[0] = cmd;
             return base.send(cmd);
         };
-        SecureCard temp = new SecureCard(sniffing);
+        SecureCard temp = new SecureCard(sniffing, slot.aidBytes);
         temp.authenticate(1, ROOT);
         temp.command(0x12, slot.currentPin.getBytes(StandardCharsets.US_ASCII)).requireSuccess();
         byte[] corrupted = captured[0].getData();
@@ -720,7 +772,7 @@ final class CardFleetService {
         beginTrace();
         int balBefore = slot.lastBalance;
         int ptsBefore = slot.lastPoints;
-        SecureCard.Transport base = tracingTransport(slot.simulator);
+        SecureCard.Transport base = tracingTransport(sharedSimulator);
         boolean[] drop = {true};
         SecureCard.Transport unreliable = cmd -> {
             ResponseAPDU reply = base.send(cmd);
@@ -730,7 +782,7 @@ final class CardFleetService {
             }
             return reply;
         };
-        SecureCard dropping = new SecureCard(unreliable);
+        SecureCard dropping = new SecureCard(unreliable, slot.aidBytes);
         dropping.authenticate(1, ROOT);
         dropping.command(0x12, slot.currentPin.getBytes(StandardCharsets.US_ASCII)).requireSuccess();
         WalletJournal journal = new WalletJournal(dropping, PENDING_DIR);
@@ -762,7 +814,7 @@ final class CardFleetService {
         beginTrace();
         int balBefore = slot.lastBalance;
         int ptsBefore = slot.lastPoints;
-        slot.card = new SecureCard(tracingTransport(slot.simulator));
+        selectSlot(slot);
         slot.card.authenticate(1, ROOT);
         String pin = (pinOverride == null || pinOverride.isBlank()) ? slot.currentPin : pinOverride.trim();
         verifyPinInternal(slot, pin);
@@ -790,7 +842,7 @@ final class CardFleetService {
         beginTrace();
         int balBefore = slot.lastBalance;
         int ptsBefore = slot.lastPoints;
-        slot.card = new SecureCard(tracingTransport(slot.simulator));
+        selectSlot(slot);
         slot.card.authenticate(2, ADMIN_ROOT);
         WalletJournal journal = new WalletJournal(slot.card, PENDING_DIR);
         SecureCard.Reply reply = journal.reconcile();
@@ -831,31 +883,40 @@ final class CardFleetService {
         }
         long cashTopup = 0;
         long transferTopup = 0;
+        long sepayTopup = 0;
         long totalDebit = 0;
         Map<String, StaffTopupSummary> byStaff = new LinkedHashMap<>();
         for (TxRecord tx : history) {
             if (!tx.ok()) continue;
             if ("CREDIT".equals(tx.type()) && tx.amount() != null) {
+                boolean isSepay = "SEPAY".equalsIgnoreCase(tx.paymentMethod());
                 boolean isTransfer = "TRANSFER".equalsIgnoreCase(tx.paymentMethod());
-                if (isTransfer) transferTopup += tx.amount();
-                else cashTopup += tx.amount();
-                String sid = tx.actorId() != null ? tx.actorId() : "system";
-                String sname = tx.actorName() != null ? tx.actorName() : "Hệ thống";
-                StaffTopupSummary prev = byStaff.get(sid);
-                byStaff.put(sid, new StaffTopupSummary(
-                        sid, sname,
-                        (prev == null ? 0 : prev.count()) + 1,
-                        (prev == null ? 0 : prev.cashTotal()) + (isTransfer ? 0 : tx.amount()),
-                        (prev == null ? 0 : prev.transferTotal()) + (isTransfer ? tx.amount() : 0),
-                        (prev == null ? 0 : prev.grandTotal()) + tx.amount()
-                ));
+                if (isSepay) {
+                    sepayTopup += tx.amount();
+                } else if (isTransfer) {
+                    transferTopup += tx.amount();
+                } else {
+                    cashTopup += tx.amount();
+                }
+                if (!isSepay) {
+                    String sid = tx.actorId() != null ? tx.actorId() : "system";
+                    String sname = tx.actorName() != null ? tx.actorName() : "Hệ thống";
+                    StaffTopupSummary prev = byStaff.get(sid);
+                    byStaff.put(sid, new StaffTopupSummary(
+                            sid, sname,
+                            (prev == null ? 0 : prev.count()) + 1,
+                            (prev == null ? 0 : prev.cashTotal()) + (isTransfer ? 0 : tx.amount()),
+                            (prev == null ? 0 : prev.transferTotal()) + (isTransfer ? tx.amount() : 0),
+                            (prev == null ? 0 : prev.grandTotal()) + tx.amount()
+                    ));
+                }
             } else if ("DEBIT".equals(tx.type()) && tx.amount() != null) {
                 totalDebit += tx.amount();
             }
         }
         DashboardStats stats = new DashboardStats(
                 cards.size(), activeCount, lockedCount, revokedCount,
-                totalBalance, totalPoints, cashTopup, transferTopup, totalDebit,
+                totalBalance, totalPoints, cashTopup, transferTopup, sepayTopup, totalDebit,
                 new ArrayList<>(byStaff.values())
         );
         return new OverviewPayload(
@@ -873,6 +934,7 @@ final class CardFleetService {
 
     private CardState readStateInternal(CardSlot slot, boolean refreshProfile) throws Exception {
         if (slot.revoked) return toCardState(slot);
+        selectSlot(slot);
         if (slot.pinLocked) {
             slot.card.authenticate(2, ADMIN_ROOT);
             byte[] status = slot.card.command(0x30, new byte[0]).requireSuccess();
@@ -915,10 +977,78 @@ final class CardFleetService {
         return toCardState(slot);
     }
 
+    synchronized CardState findCardByCustomerNum(long customerNum) throws Exception {
+        ensureInitialized();
+        CardSlot fallback = null;
+        for (CardSlot slot : fleet.values()) {
+            if (slot.customerNum == customerNum) {
+                if (!slot.revoked) return toCardState(slot);
+                fallback = slot;
+            }
+        }
+        if (fallback != null) return toCardState(fallback);
+        throw new IllegalArgumentException("Không tìm thấy thẻ thành viên cho khách hàng #" + customerNum);
+    }
+
+    synchronized CardState reportCardLost(long customerNum, String actorId, String actorName) throws Exception {
+        ensureInitialized();
+        CardSlot target = null;
+        for (CardSlot slot : fleet.values()) {
+            if (slot.customerNum == customerNum && !slot.revoked) {
+                target = slot;
+                break;
+            }
+        }
+        if (target == null) throw new IllegalArgumentException("Không tìm thấy thẻ đang hoạt động để khóa");
+        target.reportedLost = true;
+        record(target, "REPORT_LOST", "CUSTOMER", "0x00",
+                "Khách hàng báo mất thẻ & tạm khóa khẩn cấp từ App", null, null,
+                target.lastBalance, target.lastBalance, target.lastPoints, target.lastPoints,
+                true, 0x9000, 1L, actorId, actorName, null, null, "Chờ Admin cấp lại thẻ");
+        return toCardState(target);
+    }
+
+    synchronized CardState creditFromSePay(String cardId, int amount, String orderCode, String sepayTxId) throws Exception {
+        return credit(
+                cardId, amount, null, orderCode, "SEPAY",
+                "SePay tự động (" + sepayTxId + ")", "sepay", "SePay Tự Động"
+        );
+    }
+
+    synchronized List<TxRecord> transactionsForCustomer(long customerNum) {
+        List<String> ownedCardIds = new ArrayList<>();
+        for (CardSlot slot : fleet.values()) {
+            if (slot.customerNum == customerNum) ownedCardIds.add(slot.cardId);
+        }
+        List<TxRecord> out = new ArrayList<>();
+        for (TxRecord tx : history) {
+            if (ownedCardIds.contains(tx.cardId())) {
+                if ("CREDIT".equals(tx.type()) || "DEBIT".equals(tx.type()) || "REDEEM".equals(tx.type())
+                        || "REPORT_LOST".equals(tx.type()) || "REISSUE_CARD".equals(tx.type())) {
+                    out.add(tx);
+                }
+            }
+        }
+        return out;
+    }
+
+    synchronized List<TxRecord> transactionsForActor(String actorId) {
+        List<TxRecord> out = new ArrayList<>();
+        for (TxRecord tx : history) {
+            if (actorId != null && actorId.equals(tx.actorId())) {
+                if ("CREDIT".equals(tx.type()) || "DEBIT".equals(tx.type()) || "REDEEM".equals(tx.type())) {
+                    out.add(tx);
+                }
+            }
+        }
+        return out;
+    }
+
     private CardState toCardState(CardSlot slot) {
         return new CardState(
                 slot.cardId,
                 slot.customerIdHex,
+                slot.customerNum,
                 slot.name,
                 slot.tier,
                 slot.lastBalance,
@@ -928,6 +1058,7 @@ final class CardFleetService {
                 slot.personalized,
                 slot.pinLocked,
                 slot.revoked,
+                slot.reportedLost,
                 slot.pinTriesRemaining,
                 slot.currentPin,
                 slot.photoPath != null,
@@ -1020,7 +1151,8 @@ final class CardFleetService {
     }
 
     private static void requireNotRevoked(CardSlot slot) throws IOException {
-        if (slot.revoked) throw new IOException("Thẻ này đã bị thu hồi (REVOKED) và không thể giao dịch.");
+        if (slot.revoked) throw new IOException("Thẻ này đã bị thu hồi và không thể giao dịch.");
+        if (slot.reportedLost) throw new IOException("Thẻ này đang bị khách báo mất và tạm khóa.");
     }
 
     private static long elapsed(long startNano) {
@@ -1103,6 +1235,7 @@ final class CardFleetService {
     record CardState(
             String cardId,
             String customerId,
+            long customerNum,
             String name,
             int tier,
             int balance,
@@ -1112,6 +1245,7 @@ final class CardFleetService {
             boolean personalized,
             boolean pinLocked,
             boolean revoked,
+            boolean reportedLost,
             int pinTriesRemaining,
             String demoPinHint,
             boolean hasPhoto,
@@ -1156,6 +1290,7 @@ final class CardFleetService {
             long totalPoints,
             long cashTopupTotal,
             long transferTopupTotal,
+            long sepayTopupTotal,
             long debitTotal,
             List<StaffTopupSummary> staffTopups
     ) {}

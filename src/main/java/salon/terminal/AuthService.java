@@ -7,16 +7,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** Demo authentication, RBAC (STAFF vs ADMIN), and one-time top-up confirmation codes. */
+/** Production-style RBAC (CUSTOMER / STAFF / ADMIN) and one-time top-up confirmation codes. */
 final class AuthService {
     private static final HexFormat HEX = HexFormat.of();
     private static final long CHALLENGE_TTL_SECONDS = 120;
 
     private final SecureRandom random = new SecureRandom();
-    private final Map<String, UserAccount> users = Map.of(
-            "staff01", new UserAccount("staff01", "1234", "Thu ngân Lan (Quầy 1)", "STAFF"),
-            "staff02", new UserAccount("staff02", "1234", "Thu ngân Minh (Quầy 2)", "STAFF"),
-            "admin", new UserAccount("admin", "admin123", "Quản trị viên Salon", "ADMIN")
+    private final Map<String, UserAccount> staffUsers = Map.of(
+            "staff01", new UserAccount("staff01", "1234", "Thu ngân Lan", "STAFF"),
+            "staff02", new UserAccount("staff02", "1234", "Thu ngân Minh", "STAFF"),
+            "admin", new UserAccount("admin", "admin123", "Chủ Salon", "ADMIN")
     );
     private final Map<String, SessionInfo> sessions = new ConcurrentHashMap<>();
     private final Map<String, TopupChallenge> challenges = new ConcurrentHashMap<>();
@@ -25,14 +25,22 @@ final class AuthService {
         if (username == null || password == null) {
             throw new IllegalArgumentException("Thiếu tên đăng nhập hoặc mật khẩu");
         }
-        UserAccount account = users.get(username.trim().toLowerCase());
+        UserAccount account = staffUsers.get(username.trim().toLowerCase());
         if (account == null || !account.password().equals(password)) {
             throw new IllegalArgumentException("Sai tên đăng nhập hoặc mật khẩu");
         }
-        byte[] raw = new byte[16];
+        return createSession(account.username(), account.fullName(), account.role(), null, null);
+    }
+
+    SessionInfo createCustomerSession(long customerNum, String phone, String fullName) {
+        return createSession(phone, fullName, "CUSTOMER", customerNum, phone);
+    }
+
+    private SessionInfo createSession(String username, String fullName, String role, Long customerNum, String phone) {
+        byte[] raw = new byte[20];
         random.nextBytes(raw);
         String token = HEX.formatHex(raw);
-        SessionInfo session = new SessionInfo(token, account.username(), account.fullName(), account.role());
+        SessionInfo session = new SessionInfo(token, username, fullName, role, customerNum, phone);
         sessions.put(token, session);
         return session;
     }
@@ -48,9 +56,9 @@ final class AuthService {
 
     List<PublicAccount> demoAccounts() {
         return List.of(
-                new PublicAccount("staff01", "Thu ngân Lan (Quầy 1)", "STAFF", "1234"),
-                new PublicAccount("staff02", "Thu ngân Minh (Quầy 2)", "STAFF", "1234"),
-                new PublicAccount("admin", "Quản trị viên Salon", "ADMIN", "admin123")
+                new PublicAccount("staff01", "Thu ngân Lan", "STAFF", "1234"),
+                new PublicAccount("staff02", "Thu ngân Minh", "STAFF", "1234"),
+                new PublicAccount("admin", "Chủ Salon", "ADMIN", "admin123")
         );
     }
 
@@ -86,24 +94,24 @@ final class AuthService {
     ) {
         cleanupExpiredChallenges();
         if (challengeId == null || challengeId.isBlank() || inputCode == null || inputCode.isBlank()) {
-            throw new IllegalArgumentException("Cần nhập mã xác nhận nạp tiền để tránh thao tác nhầm");
+            throw new IllegalArgumentException("Vui lòng nhập mã xác nhận phiếu thu");
         }
         TopupChallenge challenge = challenges.get(challengeId.trim());
         if (challenge == null) {
-            throw new IllegalArgumentException("Mã xác nhận không tồn tại hoặc đã được sử dụng");
+            throw new IllegalArgumentException("Mã xác nhận không tồn tại hoặc đã sử dụng");
         }
         if (Instant.now().getEpochSecond() > challenge.expiresAtEpoch()) {
             challenges.remove(challengeId.trim());
-            throw new IllegalArgumentException("Mã xác nhận đã hết hạn (2 phút). Hãy tạo mã mới");
+            throw new IllegalArgumentException("Mã xác nhận đã hết hạn (2 phút). Hãy tạo phiếu mới");
         }
         if (!challenge.staffId().equals(actor.username())) {
-            throw new IllegalArgumentException("Mã xác nhận thuộc về nhân viên khác");
+            throw new IllegalArgumentException("Phiếu xác nhận thuộc về nhân viên khác");
         }
         if (!challenge.cardId().equals(cardId) || challenge.amount() != amount) {
-            throw new IllegalArgumentException("Thông tin thẻ hoặc số tiền không khớp với phiếu xác nhận");
+            throw new IllegalArgumentException("Thông tin thẻ hoặc số tiền không khớp phiếu thu");
         }
         if (!challenge.code().equalsIgnoreCase(inputCode.trim())) {
-            throw new IllegalArgumentException("Mã xác nhận không đúng (cần nhập chính xác mã trên phiếu)");
+            throw new IllegalArgumentException("Mã xác nhận không chính xác");
         }
         challenges.remove(challengeId.trim());
         return challenge;
@@ -118,9 +126,24 @@ final class AuthService {
 
     record PublicAccount(String username, String fullName, String role, String demoPassword) {}
 
-    record SessionInfo(String token, String username, String fullName, String role) {
+    record SessionInfo(
+            String token,
+            String username,
+            String fullName,
+            String role,
+            Long customerNum,
+            String phone
+    ) {
         boolean isAdmin() {
             return "ADMIN".equals(role);
+        }
+
+        boolean isStaffOrAdmin() {
+            return "STAFF".equals(role) || "ADMIN".equals(role);
+        }
+
+        boolean isCustomer() {
+            return "CUSTOMER".equals(role) && customerNum != null;
         }
     }
 

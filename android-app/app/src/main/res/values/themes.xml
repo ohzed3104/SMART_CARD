@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.RoseSalon" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">#FFF9FB</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>
