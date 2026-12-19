@@ -29,6 +29,7 @@ public final class DemoServer {
     private final PostgresMirror postgres = new PostgresMirror();
     private final CardFleetService fleet = new CardFleetService(postgres);
     private final CustomerPortalService customerPortal = new CustomerPortalService(fleet, auth, postgres);
+    private final VirtualPortManager portManager = new VirtualPortManager(fleet);
 
     private DemoServer() {}
 
@@ -36,6 +37,7 @@ public final class DemoServer {
         DemoServer app = new DemoServer();
         app.fleet.ensureInitialized();
         app.customerPortal.seedDefaultAccounts();
+        app.portManager.initDefaultPort(app.fleet.activeCardId());
         int port = args.length > 0 ? Integer.parseInt(args[0]) : 8081;
         // Bind 0.0.0.0 so Android Emulator (10.0.2.2) and LAN devices can reach the API
         HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
@@ -56,6 +58,8 @@ public final class DemoServer {
         server.createContext("/api/customer/sepay/create", app::customerCreateSepay);
         server.createContext("/api/customer/sepay/status", app::customerSepayStatus);
         server.createContext("/api/customer/report-lost", app::customerReportLost);
+        server.createContext("/api/customer/change-pin", app::customerChangePin);
+        server.createContext("/api/customer/photo", app::customerUploadPhoto);
 
         // SePay Automated Webhook
         server.createContext("/api/webhooks/sepay", app::sepayWebhook);
@@ -95,6 +99,10 @@ public final class DemoServer {
         server.createContext("/api/lab/network-drop", app::labNetworkDrop);
         server.createContext("/api/lab/retry", app::labRetry);
         server.createContext("/api/lab/reconcile", app::labReconcile);
+        server.createContext("/api/lab/crypto", app::labCryptoInspect);
+        server.createContext("/api/lab/ports", app::labPorts);
+        server.createContext("/api/lab/ports/remove", app::labPortRemove);
+        server.createContext("/api/lab/ports/auth", app::labPortAuth);
 
         // Legacy/Full Overview (ADMIN or unauthenticated CLI test)
         server.createContext("/api/database/overview", app::overview);
@@ -152,7 +160,8 @@ public final class DemoServer {
             AuthService.SessionInfo session = customerPortal.register(
                     optString(body, "phone"),
                     optString(body, "password"),
-                    optString(body, "fullName")
+                    optString(body, "fullName"),
+                    optString(body, "branchCode")
             );
             respondJson(ex, 200, session);
         } catch (Exception e) {
@@ -212,6 +221,7 @@ public final class DemoServer {
                     customer.customerNum(),
                     serviceIds,
                     optString(body, "stylist"),
+                    optString(body, "branchCode"),
                     optString(body, "appointmentTime"),
                     optString(body, "note")
             ));
@@ -266,6 +276,44 @@ public final class DemoServer {
         try {
             var card = fleet.reportCardLost(customer.customerNum(), customer.username(), customer.fullName());
             respondJson(ex, 200, card);
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void customerChangePin(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        AuthService.SessionInfo customer = requireCustomer(ex);
+        if (customer == null) return;
+        try {
+            JsonObject body = readJson(ex);
+            var ownedCard = fleet.findCardByCustomerNum(customer.customerNum());
+            var updated = fleet.changePin(
+                    ownedCard.cardId(),
+                    optString(body, "oldPin"),
+                    optString(body, "newPin"),
+                    customer.username(),
+                    customer.fullName() + " (App)"
+            );
+            respondJson(ex, 200, updated);
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void customerUploadPhoto(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        AuthService.SessionInfo customer = requireCustomer(ex);
+        if (customer == null) return;
+        try {
+            JsonObject body = readJson(ex);
+            var ownedCard = fleet.findCardByCustomerNum(customer.customerNum());
+            respondJson(ex, 200, fleet.uploadPhoto(
+                    ownedCard.cardId(),
+                    optString(body, "dataUrl"),
+                    customer.username(),
+                    customer.fullName() + " (App)"
+            ));
         } catch (Exception e) {
             error(ex, 400, e);
         }
@@ -566,6 +614,8 @@ public final class DemoServer {
             out.put("transactions", ov.transactions());
             out.put("bookings", customerPortal.allBookings());
             out.put("sepayOrders", customerPortal.allSepayOrders());
+            out.put("branches", CardFleetService.BRANCHES);
+            out.put("ports", portManager.listPorts());
             respondJson(ex, 200, out);
         } catch (Exception e) {
             error(ex, 400, e);
@@ -579,10 +629,11 @@ public final class DemoServer {
             JsonObject body = readJson(ex);
             AuthService.SessionInfo actor = resolveSession(ex);
             String name = optString(body, "name");
+            String branchCode = optString(body, "branchCode");
             int tier = optInt(body, "tier") == null ? 0 : optInt(body, "tier");
             int limit = optInt(body, "limit") == null ? 1_000_000 : optInt(body, "limit");
             String pin = optString(body, "pin");
-            respondJson(ex, 200, fleet.issueCard(name, tier, limit, pin, actorId(actor), actorName(actor)));
+            respondJson(ex, 200, fleet.issueCard(name, branchCode, tier, limit, pin, actorId(actor), actorName(actor)));
         } catch (Exception e) {
             error(ex, 400, e);
         }
@@ -594,11 +645,11 @@ public final class DemoServer {
         try {
             JsonObject body = readJson(ex);
             AuthService.SessionInfo actor = resolveSession(ex);
-            CardFleetService.CardState created = fleet.reissueCard(
-                    optString(body, "cardId"), actorId(actor), actorName(actor)
+            CardFleetService.ReissueResult result = fleet.reissueCardWithDiff(
+                    optString(body, "cardId"), optString(body, "branchCode"), actorId(actor), actorName(actor)
             );
-            customerPortal.rebindCardForCustomer(created.customerNum(), created.cardId());
-            respondJson(ex, 200, created);
+            customerPortal.rebindCardForCustomer(result.newCard().customerNum(), result.newCard().cardId());
+            respondJson(ex, 200, result);
         } catch (Exception e) {
             error(ex, 400, e);
         }
@@ -610,7 +661,7 @@ public final class DemoServer {
         try {
             JsonObject body = readJson(ex);
             AuthService.SessionInfo actor = resolveSession(ex);
-            respondJson(ex, 200, fleet.updateProfile(
+            respondJson(ex, 200, fleet.updateProfileWithDiff(
                     optString(body, "cardId"), optString(body, "name"), reqInt(body, "tier"),
                     actorId(actor), actorName(actor)
             ));
@@ -729,6 +780,63 @@ public final class DemoServer {
             JsonObject body = readJson(ex);
             AuthService.SessionInfo actor = resolveSession(ex);
             respondJson(ex, 200, fleet.reconcilePending(optString(body, "cardId"), actorId(actor), actorName(actor)));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void labCryptoInspect(HttpExchange ex) throws IOException {
+        if (!method(ex, "GET")) return;
+        if (!requireAdmin(ex)) return;
+        try {
+            respondJson(ex, 200, fleet.inspectCrypto(queryParam(ex, "cardId")));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void labPorts(HttpExchange ex) throws IOException {
+        if ("GET".equals(ex.getRequestMethod())) {
+            addCorsHeaders(ex);
+            if (!requireAdmin(ex)) return;
+            respondJson(ex, 200, Map.of("ports", portManager.listPorts()));
+            return;
+        }
+        if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
+        try {
+            JsonObject body = readJson(ex);
+            int port = reqInt(body, "port");
+            String label = optString(body, "label");
+            String cardId = optString(body, "cardId");
+            if (cardId == null || cardId.isBlank()) cardId = fleet.activeCardId();
+            respondJson(ex, 200, portManager.addPort(port, label, cardId));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void labPortRemove(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
+        try {
+            JsonObject body = readJson(ex);
+            portManager.removePort(reqInt(body, "port"));
+            respondJson(ex, 200, Map.of("ok", true));
+        } catch (Exception e) {
+            error(ex, 400, e);
+        }
+    }
+
+    private void labPortAuth(HttpExchange ex) throws IOException {
+        if (!method(ex, "POST")) return;
+        if (!requireAdmin(ex)) return;
+        try {
+            JsonObject body = readJson(ex);
+            int port = reqInt(body, "port");
+            String cardId = optString(body, "cardId");
+            int role = optInt(body, "role") == null ? 1 : optInt(body, "role");
+            respondJson(ex, 200, portManager.authenticateOverPort(port, cardId, role));
         } catch (Exception e) {
             error(ex, 400, e);
         }

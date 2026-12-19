@@ -1,5 +1,6 @@
 package vn.rosesalon.member.data
 
+import android.content.Context
 import com.google.gson.Gson
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -9,6 +10,30 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+
+class SessionStore(context: Context) {
+    private val prefs = context.getSharedPreferences("rose_salon_member_prefs", Context.MODE_PRIVATE)
+    private val gson = Gson()
+
+    fun loadBaseUrl(): String = prefs.getString("base_url", "http://10.0.2.2:8081") ?: "http://10.0.2.2:8081"
+
+    fun saveBaseUrl(url: String) {
+        prefs.edit().putString("base_url", url.trim().trimEnd('/')).apply()
+    }
+
+    fun loadSession(): CustomerSession? {
+        val raw = prefs.getString("session_json", null) ?: return null
+        return runCatching { gson.fromJson(raw, CustomerSession::class.java) }.getOrNull()
+    }
+
+    fun saveSession(session: CustomerSession?) {
+        if (session == null) {
+            prefs.edit().remove("session_json").apply()
+        } else {
+            prefs.edit().putString("session_json", gson.toJson(session)).apply()
+        }
+    }
+}
 
 class SalonApi(initialBaseUrl: String = "http://10.0.2.2:8081") {
     @Volatile
@@ -27,10 +52,10 @@ class SalonApi(initialBaseUrl: String = "http://10.0.2.2:8081") {
     suspend fun login(phone: String, password: String): CustomerSession =
         post("/api/customer/login", mapOf("phone" to phone, "password" to password), CustomerSession::class.java)
 
-    suspend fun register(phone: String, password: String, fullName: String): CustomerSession =
+    suspend fun register(phone: String, password: String, fullName: String, branchCode: String = "RS01"): CustomerSession =
         post(
             "/api/customer/register",
-            mapOf("phone" to phone, "password" to password, "fullName" to fullName),
+            mapOf("phone" to phone, "password" to password, "fullName" to fullName, "branchCode" to branchCode),
             CustomerSession::class.java
         )
 
@@ -40,6 +65,7 @@ class SalonApi(initialBaseUrl: String = "http://10.0.2.2:8081") {
     suspend fun createBooking(
         serviceIds: List<Int>,
         stylist: String,
+        branchCode: String,
         appointmentTime: String,
         note: String
     ): BookingRecord = post(
@@ -47,6 +73,7 @@ class SalonApi(initialBaseUrl: String = "http://10.0.2.2:8081") {
         mapOf(
             "serviceIds" to serviceIds,
             "stylist" to stylist,
+            "branchCode" to branchCode,
             "appointmentTime" to appointmentTime,
             "note" to note
         ),
@@ -65,12 +92,18 @@ class SalonApi(initialBaseUrl: String = "http://10.0.2.2:8081") {
     suspend fun reportCardLost(): CardState =
         post("/api/customer/report-lost", emptyMap<String, Any>(), CardState::class.java)
 
+    suspend fun changePin(oldPin: String, newPin: String): CardState =
+        post("/api/customer/change-pin", mapOf("oldPin" to oldPin, "newPin" to newPin), CardState::class.java)
+
+    suspend fun uploadPhoto(dataUrl: String): CardState =
+        post("/api/customer/photo", mapOf("dataUrl" to dataUrl), CardState::class.java)
+
     suspend fun logout() {
         runCatching { post("/api/auth/logout", emptyMap<String, Any>(), Map::class.java) }
         token = null
     }
 
-    fun photoUrl(cardId: String): String = "$baseUrl/api/card/photo?cardId=$cardId"
+    fun photoUrl(cardId: String, version: Int = 0): String = "$baseUrl/api/card/photo?cardId=$cardId&v=$version"
 
     private suspend fun <T> get(path: String, clazz: Class<T>): T = withContext(Dispatchers.IO) {
         val builder = Request.Builder().url(baseUrl + path).get()

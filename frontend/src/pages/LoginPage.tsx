@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { KeyRound, Scissors } from 'lucide-react';
+import { KeyRound } from 'lucide-react';
 import { api } from '../api';
 import { SessionInfo } from '../types';
 
@@ -31,20 +31,9 @@ export function LoginPage({ onLogin }: Props) {
       <div className="login-card">
         <div className="login-hero">
           <div>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-              <div
-                style={{
-                  width: 40,
-                  height: 40,
-                  borderRadius: 12,
-                  background: 'rgba(255,255,255,0.22)',
-                  display: 'grid',
-                  placeItems: 'center',
-                }}
-              >
-                <Scissors size={20} />
-              </div>
-              <span style={{ fontWeight: 600, letterSpacing: '0.04em' }}>ROSÉ HAIR SALON</span>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 12 }}>
+              <img src="/logo.jpg" alt="Rosé Hair Salon" className="brand-logo-img" />
+              <span style={{ fontWeight: 700, letterSpacing: '0.06em', fontSize: 15 }}>ROSÉ HAIR SALON</span>
             </div>
             <h1>Chăm sóc mái tóc, nâng niu từng trải nghiệm</h1>
             <p>

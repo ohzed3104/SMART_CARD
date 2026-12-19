@@ -73,6 +73,7 @@ export function StaffPosPage({
   // Checkout states
   const [selectedMenuIds, setSelectedMenuIds] = useState<number[]>([1]);
   const [activeBookingId, setActiveBookingId] = useState<string | null>(null);
+  const [branchFilter, setBranchFilter] = useState<string>('ALL');
   const [customDebitMode, setCustomDebitMode] = useState(false);
   const [debitInput, setDebitInput] = useState('120000');
   const [eligibleInput, setEligibleInput] = useState('120000');
@@ -95,6 +96,13 @@ export function StaffPosPage({
   const [formErr, setFormErr] = useState('');
 
   const activeBookings = useMemo(() => bookings.filter((b) => b.status === 'CONFIRMED'), [bookings]);
+  const filteredBookings = useMemo(
+    () =>
+      branchFilter === 'ALL'
+        ? activeBookings
+        : activeBookings.filter((b) => (b.branchCode || 'RS01') === branchFilter),
+    [activeBookings, branchFilter]
+  );
   const isCardBlocked = !card || card.pinLocked || card.revoked || card.reportedLost;
   const isDisabled = busy || isCardBlocked;
 
@@ -409,17 +417,29 @@ export function StaffPosPage({
           <div className="panel-head" style={{ marginBottom: 12 }}>
             <div>
               <h3 style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <CalendarClock size={17} color="#d6336c" /> Khách đã đặt lịch ({activeBookings.length})
+                <CalendarClock size={17} color="#d6336c" /> Khách đã đặt lịch ({filteredBookings.length}/{activeBookings.length})
               </h3>
               <p className="panel-sub">Chọn lịch hẹn để tự động điền dịch vụ vào hóa đơn thanh toán.</p>
             </div>
+            <select
+              className="filter-select"
+              style={{ maxWidth: 190 }}
+              value={branchFilter}
+              onChange={(e) => setBranchFilter(e.target.value)}
+            >
+              <option value="ALL">Tất cả chi nhánh</option>
+              <option value="RS01">RS01 · Hà Nội</option>
+              <option value="RS02">RS02 · TP.HCM</option>
+              <option value="RS03">RS03 · Đà Nẵng</option>
+            </select>
           </div>
           <div className="form-grid" style={{ gap: 10 }}>
-            {activeBookings.map((b) => (
+            {filteredBookings.map((b) => (
               <div key={b.id} className="booking-card">
                 <div>
                   <b>{b.customerName}</b> · <span className="tag rose">{b.appointmentTime}</span>{' '}
-                  <span className="tag blue">{b.stylist}</span>
+                  <span className="tag blue">{b.stylist}</span>{' '}
+                  <span className="tag amber">{b.branchCode || 'RS01'}</span>
                   <div style={{ fontSize: 12.5, color: '#6b5869', marginTop: 4 }}>
                     {b.services.map((s) => s.name).join(', ')} — <strong>{money.format(b.totalAmount)} ₫</strong>
                   </div>
@@ -430,6 +450,24 @@ export function StaffPosPage({
               </div>
             ))}
           </div>
+        </section>
+      )}
+
+      {card?.reportedLost && !card.revoked && (
+        <section
+          className="panel"
+          style={{
+            padding: '14px 18px',
+            borderColor: 'rgba(220, 38, 38, 0.32)',
+            background: 'rgba(254, 242, 242, 0.85)',
+          }}
+        >
+          <strong style={{ color: '#b91c1c', fontSize: 14 }}>
+            Cảnh báo: Thẻ của {card.name} đang bị khách báo mất trên ứng dụng!
+          </strong>
+          <p style={{ margin: '4px 0 0', fontSize: 12.5, color: '#7f1d1d' }}>
+            Hệ thống đã khóa mọi giao dịch tại quầy để bảo vệ số dư ({money.format(card.balance)} ₫). Vui lòng hướng dẫn khách gặp Quản trị viên để cấp lại thẻ mới.
+          </p>
         </section>
       )}
 

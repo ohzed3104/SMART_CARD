@@ -1,6 +1,6 @@
 import { User, Wifi } from 'lucide-react';
 import { cardPhotoUrl } from '../api';
-import { CardState, money, TIER_SHORT } from '../types';
+import { CardState, formatCardId, money, TIER_SHORT } from '../types';
 
 type Props = {
   card: CardState | null;
@@ -47,8 +47,11 @@ export function VirtualCard({ card, tapping, photoVersion, onTap }: Props) {
         <div className="nfc-rings" />
 
         <div className="card-top">
-          <div className="card-brand">
-            Rosé <span>Salon</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <img src="/logo.jpg" alt="Rosé" className="card-mini-logo" />
+            <div className="card-brand">
+              Rosé <span>Salon</span>
+            </div>
           </div>
           <span className="card-tier">{statusBadge}</span>
         </div>
@@ -71,9 +74,7 @@ export function VirtualCard({ card, tapping, photoVersion, onTap }: Props) {
           <Wifi size={20} className="nfc-icon" />
         </div>
 
-        <div className="card-number">
-          {card?.cardId?.match(/.{1,4}/g)?.join(' ') || '•••• •••• •••• ••••'}
-        </div>
+        <div className="card-number">{formatCardId(card?.cardId)}</div>
 
         <div className="card-bottom">
           <div>

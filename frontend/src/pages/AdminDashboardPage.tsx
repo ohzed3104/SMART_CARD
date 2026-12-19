@@ -14,7 +14,7 @@ export function AdminDashboardPage({ stats, bookings, transactions, onGoCustomer
   const totalTopup =
     (stats?.cashTopupTotal ?? 0) + (stats?.transferTopupTotal ?? 0) + (stats?.sepayTopupTotal ?? 0);
   const recentBusinessTx = transactions
-    .filter((t) => ['CREDIT', 'DEBIT', 'REDEEM', 'ISSUE_CARD', 'REISSUE_CARD', 'REPORT_LOST'].includes(t.type))
+    .filter((t) => ['CREDIT', 'DEBIT', 'REDEEM', 'CHANGE_PIN', 'ISSUE_CARD', 'REISSUE_CARD', 'REPORT_LOST'].includes(t.type))
     .slice(0, 6);
   const pendingBookings = bookings.filter((b) => b.status === 'CONFIRMED');
 
@@ -105,7 +105,8 @@ export function AdminDashboardPage({ stats, bookings, transactions, onGoCustomer
               {bookings.slice(0, 5).map((b) => (
                 <div key={b.id} className="booking-card">
                   <div>
-                    <b>{b.customerName}</b> · <span style={{ fontSize: 12.5, color: '#6b5869' }}>{b.appointmentTime}</span>
+                    <b>{b.customerName}</b> · <span style={{ fontSize: 12.5, color: '#6b5869' }}>{b.appointmentTime}</span>{' '}
+                    <span className="tag amber" style={{ marginLeft: 4 }}>{b.branchCode || 'RS01'}</span>
                     <div style={{ fontSize: 12, color: '#6b5869', marginTop: 2 }}>
                       {b.services.map((s) => s.name).join(', ')} ({b.stylist})
                     </div>

@@ -65,7 +65,7 @@ final class CustomerPortalService {
         postgres.mirrorCustomerAccount(phone, hash, salt, customerNum, fullName);
     }
 
-    synchronized AuthService.SessionInfo register(String phone, String password, String fullName) throws Exception {
+    synchronized AuthService.SessionInfo register(String phone, String password, String fullName, String branchCode) throws Exception {
         seedDefaultAccounts();
         String p = normalizePhone(phone);
         if (accountsByPhone.containsKey(p)) {
@@ -77,7 +77,8 @@ final class CustomerPortalService {
         if (fullName == null || fullName.isBlank()) {
             throw new IllegalArgumentException("Vui lòng nhập họ và tên");
         }
-        CardFleetService.CardState card = fleet.issueCard(fullName.trim(), 0, 1_000_000, "654321", p, fullName.trim());
+        String unit = normalizeBranchCode(branchCode);
+        CardFleetService.CardState card = fleet.issueCard(fullName.trim(), unit, 0, 1_000_000, "654321", p, fullName.trim());
         String salt = randomHex(16);
         String hash = sha256(salt + ":" + password);
         CustomerAccount acc = new CustomerAccount(p, hash, salt, card.customerNum(), card.name());
@@ -116,6 +117,7 @@ final class CustomerPortalService {
                 CardFleetService.CATALOG,
                 CardFleetService.POS_MENU,
                 STYLISTS,
+                CardFleetService.BRANCHES,
                 myBookings,
                 myOrders,
                 fleet.transactionsForCustomer(customerNum)
@@ -123,7 +125,7 @@ final class CustomerPortalService {
     }
 
     synchronized BookingRecord createBooking(
-            long customerNum, List<Integer> serviceIds, String stylist, String appointmentTime, String note
+            long customerNum, List<Integer> serviceIds, String stylist, String branchCode, String appointmentTime, String note
     ) throws Exception {
         if (serviceIds == null || serviceIds.isEmpty()) {
             throw new IllegalArgumentException("Vui lòng chọn ít nhất 1 dịch vụ");
@@ -147,6 +149,8 @@ final class CustomerPortalService {
         if (picked.isEmpty()) throw new IllegalArgumentException("Dịch vụ đã chọn không hợp lệ");
         String id = "BK-" + randomHex(4).toUpperCase();
         String chosenStylist = (stylist == null || stylist.isBlank()) ? STYLISTS.get(0) : stylist.trim();
+        String unit = normalizeBranchCode(branchCode);
+        String branchName = resolveBranchName(unit);
         String cleanNote = note == null ? "" : note.trim();
         BookingRecord rec = new BookingRecord(
                 id,
@@ -157,6 +161,8 @@ final class CustomerPortalService {
                 total,
                 eligible,
                 chosenStylist,
+                unit,
+                branchName,
                 appointmentTime.trim(),
                 "CONFIRMED",
                 cleanNote,
@@ -165,7 +171,7 @@ final class CustomerPortalService {
         bookings.put(id, rec);
         postgres.mirrorBooking(
                 rec.id(), rec.customerNum(), rec.cardId(), rec.customerName(), GSON.toJson(picked),
-                rec.totalAmount(), rec.eligibleAmount(), rec.stylist(), rec.appointmentTime(), rec.status(), rec.note()
+                rec.totalAmount(), rec.eligibleAmount(), rec.stylist(), rec.branchCode(), rec.appointmentTime(), rec.status(), rec.note()
         );
         return rec;
     }
@@ -183,7 +189,7 @@ final class CustomerPortalService {
         postgres.mirrorBooking(
                 updated.id(), updated.customerNum(), updated.cardId(), updated.customerName(),
                 GSON.toJson(updated.services()), updated.totalAmount(), updated.eligibleAmount(),
-                updated.stylist(), updated.appointmentTime(), updated.status(), updated.note()
+                updated.stylist(), updated.branchCode(), updated.appointmentTime(), updated.status(), updated.note()
         );
         return updated;
     }
@@ -196,7 +202,7 @@ final class CustomerPortalService {
         postgres.mirrorBooking(
                 updated.id(), updated.customerNum(), updated.cardId(), updated.customerName(),
                 GSON.toJson(updated.services()), updated.totalAmount(), updated.eligibleAmount(),
-                updated.stylist(), updated.appointmentTime(), updated.status(), updated.note()
+                updated.stylist(), updated.branchCode(), updated.appointmentTime(), updated.status(), updated.note()
         );
         return updated;
     }
@@ -321,7 +327,7 @@ final class CustomerPortalService {
                 postgres.mirrorBooking(
                         updated.id(), updated.customerNum(), updated.cardId(), updated.customerName(),
                         GSON.toJson(updated.services()), updated.totalAmount(), updated.eligibleAmount(),
-                        updated.stylist(), updated.appointmentTime(), updated.status(), updated.note()
+                        updated.stylist(), updated.branchCode(), updated.appointmentTime(), updated.status(), updated.note()
                 );
             }
         }
@@ -345,7 +351,7 @@ final class CustomerPortalService {
         for (BookingRecord b : bookings.values()) {
             postgres.mirrorBooking(
                     b.id(), b.customerNum(), b.cardId(), b.customerName(), GSON.toJson(b.services()),
-                    b.totalAmount(), b.eligibleAmount(), b.stylist(), b.appointmentTime(), b.status(), b.note()
+                    b.totalAmount(), b.eligibleAmount(), b.stylist(), b.branchCode(), b.appointmentTime(), b.status(), b.note()
             );
         }
         for (SepayOrder o : ordersByCode.values()) {
@@ -384,6 +390,22 @@ final class CustomerPortalService {
         return URLEncoder.encode(s, StandardCharsets.UTF_8);
     }
 
+    private static String normalizeBranchCode(String raw) {
+        if (raw == null || raw.isBlank()) return "RS01";
+        String up = raw.trim().toUpperCase();
+        for (CardFleetService.BranchInfo b : CardFleetService.BRANCHES) {
+            if (b.code().equals(up)) return b.code();
+        }
+        return "RS01";
+    }
+
+    private static String resolveBranchName(String code) {
+        for (CardFleetService.BranchInfo b : CardFleetService.BRANCHES) {
+            if (b.code().equals(code)) return b.name();
+        }
+        return "Hà Nội — Cơ sở 1";
+    }
+
     private record CustomerAccount(String phone, String passwordHash, String salt, long customerNum, String fullName) {}
 
     record BookingRecord(
@@ -395,6 +417,8 @@ final class CustomerPortalService {
             int totalAmount,
             int eligibleAmount,
             String stylist,
+            String branchCode,
+            String branchName,
             String appointmentTime,
             String status,
             String note,
@@ -402,12 +426,12 @@ final class CustomerPortalService {
     ) {
         BookingRecord withStatus(String nextStatus) {
             return new BookingRecord(id, customerNum, cardId, customerName, services, totalAmount, eligibleAmount,
-                    stylist, appointmentTime, nextStatus, note, createdAt);
+                    stylist, branchCode, branchName, appointmentTime, nextStatus, note, createdAt);
         }
 
         BookingRecord withCardId(String nextCardId) {
             return new BookingRecord(id, customerNum, nextCardId, customerName, services, totalAmount, eligibleAmount,
-                    stylist, appointmentTime, status, note, createdAt);
+                    stylist, branchCode, branchName, appointmentTime, status, note, createdAt);
         }
     }
 
@@ -444,6 +468,7 @@ final class CustomerPortalService {
             List<CardFleetService.ServiceItem> redeemCatalog,
             List<CardFleetService.SalonMenuItem> serviceMenu,
             List<String> stylists,
+            List<CardFleetService.BranchInfo> branches,
             List<BookingRecord> bookings,
             List<SepayOrder> sepayOrders,
             List<CardFleetService.TxRecord> transactions

@@ -16,6 +16,56 @@ export type SessionInfo = {
   role: UserRole;
 };
 
+export type BranchInfo = {
+  code: string;
+  name: string;
+};
+
+export type CryptoSnapshot = {
+  cardId: string;
+  pinSaltHex: string;
+  wrappedMkUserHex: string;
+  wrappedMkAdminHex: string;
+  profileIvHex: string;
+  encryptedProfileHex: string;
+};
+
+export type OverwriteResult = {
+  before: CardState;
+  after: CardState;
+  cryptoBefore: CryptoSnapshot;
+  cryptoAfter: CryptoSnapshot;
+};
+
+export type ReissueResult = {
+  oldCard: CardState;
+  newCard: CardState;
+  oldCrypto: CryptoSnapshot;
+  newCrypto: CryptoSnapshot;
+};
+
+export type PortInfo = {
+  port: number;
+  label: string;
+  active: boolean;
+  boundCardId: string;
+  apduCount: number;
+  lastAuthStatus: string;
+  createdAt: string;
+};
+
+export type PortAuthResult = {
+  port: number;
+  label: string;
+  cardId: string;
+  customerName: string;
+  role: string;
+  ok: boolean;
+  durationMs: number;
+  message: string;
+  steps: string[];
+};
+
 export type ServiceItem = {
   id: number;
   name: string;
@@ -83,6 +133,8 @@ export type BookingRecord = {
   totalAmount: number;
   eligibleAmount: number;
   stylist: string;
+  branchCode?: string;
+  branchName?: string;
   appointmentTime: string;
   status: 'CONFIRMED' | 'COMPLETED' | 'CANCELLED';
   note: string;
@@ -177,6 +229,8 @@ export type AdminOverviewPayload = {
   transactions: TxRecord[];
   bookings: BookingRecord[];
   sepayOrders: SepayOrder[];
+  branches: BranchInfo[];
+  ports: PortInfo[];
 };
 
 export type SecurityLabResult = {
@@ -199,6 +253,14 @@ export const money = new Intl.NumberFormat('vi-VN');
 
 export function tierLabel(tier: number): string {
   return TIER_LABELS[tier] ?? `Hạng ${tier}`;
+}
+
+export function formatCardId(id: string | null | undefined): string {
+  if (!id) return '••••-••••••••-••••';
+  if (id.length === 16) {
+    return `${id.slice(0, 4)}-${id.slice(4, 12)}-${id.slice(12, 16)}`;
+  }
+  return id.match(/.{1,4}/g)?.join(' ') || id;
 }
 
 export function moneyToVietnamese(amount: number): string {

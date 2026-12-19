@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   CreditCard,
   PlusCircle,
   ShieldCheck,
@@ -10,11 +11,20 @@ import {
 } from 'lucide-react';
 import { api, cardPhotoUrl } from '../api';
 import { VirtualCard } from '../components/VirtualCard';
-import { CardState, money, tierLabel } from '../types';
+import {
+  BranchInfo,
+  CardState,
+  formatCardId,
+  money,
+  OverwriteResult,
+  ReissueResult,
+  tierLabel,
+} from '../types';
 
 type Props = {
   card: CardState | null;
   cards: CardState[];
+  branches: BranchInfo[];
   photoVersion: number;
   onSelectCard: (cardId: string) => void;
   onPhotoUpdated: () => void;
@@ -25,6 +35,7 @@ type Props = {
 export function AdminCustomersPage({
   card,
   cards,
+  branches,
   photoVersion,
   onSelectCard,
   onPhotoUpdated,
@@ -35,13 +46,16 @@ export function AdminCustomersPage({
   const [tierFilter, setTierFilter] = useState<'all' | '0' | '1' | '2'>('all');
   const [busy, setBusy] = useState(false);
 
-  // Edit profile form
+  // Edit / Overwrite profile form
   const [editName, setEditName] = useState('');
   const [editTier, setEditTier] = useState(0);
+  const [overwriteDiff, setOverwriteDiff] = useState<OverwriteResult | null>(null);
+  const [reissueDiff, setReissueDiff] = useState<ReissueResult | null>(null);
 
-  // Issue new card modal
+  // Issue new card modal (with Branch selector for structured Card ID)
   const [issueOpen, setIssueOpen] = useState(false);
   const [newName, setNewName] = useState('');
+  const [newBranch, setNewBranch] = useState('RS01');
   const [newTier, setNewTier] = useState(0);
   const [newLimit, setNewLimit] = useState('1000000');
   const [newPin, setNewPin] = useState('654321');
@@ -61,7 +75,7 @@ export function AdminCustomersPage({
       return (
         c.name.toLowerCase().includes(q) ||
         c.cardId.toLowerCase().includes(q) ||
-        c.customerId.toLowerCase().includes(q)
+        formatCardId(c.cardId).toLowerCase().includes(q)
       );
     });
   }, [cards, query, tierFilter]);
@@ -99,15 +113,133 @@ export function AdminCustomersPage({
     e.target.value = '';
   };
 
+  const branchOptions = branches.length
+    ? branches
+    : [
+        { code: 'RS01', name: 'Cơ sở 1 — Hà Nội' },
+        { code: 'RS02', name: 'Cơ sở 2 — TP.HCM' },
+        { code: 'RS03', name: 'Cơ sở 3 — Đà Nẵng' },
+      ];
+
   return (
     <div className="stack">
+      {/* Bảng so sánh Thẻ cũ <-> Thẻ mới ngay khi vừa Cấp lại thẻ */}
+      {reissueDiff && (
+        <section className="diff-box">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <h3 style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 15.5 }}>
+              <CreditCard size={18} color="#e11d68" /> Đối chiếu Thông tin Thẻ cũ <ArrowRight size={15} /> Thẻ mới
+            </h3>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setReissueDiff(null)}>
+              Đóng đối chiếu
+            </button>
+          </div>
+          <div className="diff-grid">
+            <div className="diff-col">
+              <span className="tag bad">Thẻ cũ — Đã thu hồi (REVOKED)</span>
+              <div>
+                Mã thẻ: <strong className="mono">{formatCardId(reissueDiff.oldCard.cardId)}</strong>
+              </div>
+              <div>
+                Chủ thẻ: <strong>{reissueDiff.oldCard.name}</strong> ({tierLabel(reissueDiff.oldCard.tier)})
+              </div>
+              <div>
+                Số dư trước thu hồi: <strong className="mono">{money.format(reissueDiff.oldCard.balance)} ₫</strong>
+              </div>
+              <div className="diff-hex">wrappedMK_User cũ: {reissueDiff.oldCrypto.wrappedMkUserHex}</div>
+            </div>
+            <div className="diff-col new-side">
+              <span className="tag ok">Thẻ mới — Đang hoạt động (ACTIVE)</span>
+              <div>
+                Mã thẻ mới: <strong className="mono">{formatCardId(reissueDiff.newCard.cardId)}</strong>
+              </div>
+              <div>
+                Chủ thẻ: <strong>{reissueDiff.newCard.name}</strong> ({tierLabel(reissueDiff.newCard.tier)})
+              </div>
+              <div>
+                Số dư đã chuyển sang: <strong className="mono">{money.format(reissueDiff.newCard.balance)} ₫</strong>
+              </div>
+              <div className="diff-hex">wrappedMK_User mới: {reissueDiff.newCrypto.wrappedMkUserHex}</div>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Bảng so sánh Trước <-> Sau khi Ghi đè thông tin (0x22) */}
+      {overwriteDiff && (
+        <section className="diff-box">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <h3 style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 15.5 }}>
+              <ShieldCheck size={18} color="#e11d68" /> Đối chiếu Ghi đè thông tin lên thẻ (Trước <ArrowRight size={15} /> Sau)
+            </h3>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setOverwriteDiff(null)}>
+              Đóng đối chiếu
+            </button>
+          </div>
+          <div className="diff-grid">
+            <div className="diff-col">
+              <span className="tag amber">Trước khi ghi đè</span>
+              <div>
+                Họ tên: <strong>{overwriteDiff.before.name}</strong> · {tierLabel(overwriteDiff.before.tier)}
+              </div>
+              <div className="diff-hex">IV cũ: {overwriteDiff.cryptoBefore.profileIvHex}</div>
+              <div className="diff-hex">Bản mã cũ: {overwriteDiff.cryptoBefore.encryptedProfileHex.slice(0, 32)}…</div>
+            </div>
+            <div className="diff-col new-side">
+              <span className="tag ok">Sau khi ghi đè (AES-CBC + IV mới)</span>
+              <div>
+                Họ tên: <strong>{overwriteDiff.after.name}</strong> · {tierLabel(overwriteDiff.after.tier)}
+              </div>
+              <div className="diff-hex">IV mới: {overwriteDiff.cryptoAfter.profileIvHex}</div>
+              <div className="diff-hex">Bản mã mới: {overwriteDiff.cryptoAfter.encryptedProfileHex.slice(0, 32)}…</div>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {cards.some((c) => c.reportedLost && !c.revoked) && (
+        <section
+          className="panel"
+          style={{
+            padding: '14px 18px',
+            borderColor: 'rgba(220, 38, 38, 0.35)',
+            background: 'rgba(254, 242, 242, 0.88)',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+            <div>
+              <strong style={{ color: '#b91c1c', fontSize: 14 }}>
+                Có {cards.filter((c) => c.reportedLost && !c.revoked).length} thẻ khách hàng báo mất từ App đang chờ cấp lại!
+              </strong>
+              <p style={{ margin: '3px 0 0', fontSize: 12.5, color: '#7f1d1d' }}>
+                Chọn thẻ báo mất bên dưới để thu hồi thẻ cũ và cấp thẻ mới bảo toàn toàn bộ số dư &amp; điểm.
+              </p>
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {cards
+                .filter((c) => c.reportedLost && !c.revoked)
+                .map((lostCard) => (
+                  <button
+                    key={lostCard.cardId}
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={() => onSelectCard(lostCard.cardId)}
+                  >
+                    Xử lý thẻ: {lostCard.name} ({formatCardId(lostCard.cardId)})
+                  </button>
+                ))}
+            </div>
+          </div>
+        </section>
+      )}
+
       <div className="master-detail">
         {/* LEFT: Danh sách khách hàng */}
         <section className="panel">
           <div className="panel-head">
             <div>
               <h3>Danh sách khách hàng &amp; thẻ ({filtered.length})</h3>
-              <p className="panel-sub">Chọn khách hàng để xem số dư, cập nhật hạng hoặc cấp lại thẻ.</p>
+              <p className="panel-sub">Mã thẻ theo quy chuẩn Đơn vị – Ngày cấp – Thứ tự.</p>
             </div>
             <button type="button" className="btn btn-primary btn-sm" onClick={() => setIssueOpen(true)}>
               <PlusCircle size={15} /> Cấp thẻ mới
@@ -117,7 +249,7 @@ export function AdminCustomersPage({
           <div className="filter-bar">
             <input
               className="search-input"
-              placeholder="Tìm theo họ tên hoặc số thẻ…"
+              placeholder="Tìm theo họ tên hoặc mã thẻ (RS01-...)…"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -137,7 +269,7 @@ export function AdminCustomersPage({
             <table className="table" style={{ minWidth: 500 }}>
               <thead>
                 <tr>
-                  <th>Khách hàng</th>
+                  <th>Khách hàng &amp; Mã thẻ</th>
                   <th>Hạng</th>
                   <th>Số dư</th>
                   <th>Trạng thái</th>
@@ -161,8 +293,8 @@ export function AdminCustomersPage({
                         )}
                         <div>
                           <b>{c.name}</b>
-                          <div className="mono" style={{ fontSize: 11.5, color: '#988696' }}>
-                            {c.cardId.slice(0, 12)}…
+                          <div className="mono" style={{ fontSize: 11.5, color: '#938092' }}>
+                            {formatCardId(c.cardId)}
                           </div>
                         </div>
                       </div>
@@ -196,7 +328,7 @@ export function AdminCustomersPage({
         {/* RIGHT: Chi tiết khách hàng đang chọn */}
         <section className="panel">
           {!card ? (
-            <p style={{ color: '#988696' }}>Chọn một khách hàng ở danh sách bên trái.</p>
+            <p style={{ color: '#938092' }}>Chọn một khách hàng ở danh sách bên trái.</p>
           ) : (
             <div className="stack" style={{ gap: 16 }}>
               <div className="panel-head" style={{ marginBottom: 0 }}>
@@ -221,8 +353,8 @@ export function AdminCustomersPage({
                 <div className="alert-banner">
                   <AlertTriangle size={18} />
                   <span>
-                    Khách hàng đã <strong>báo mất thẻ</strong> từ ứng dụng di động. Hãy bấm <strong>Cấp lại thẻ</strong>{' '}
-                    để khóa thẻ cũ và chuyển toàn bộ số dư sang thẻ mới.
+                    Khách hàng đã <strong>báo mất thẻ</strong> từ ứng dụng di động. Hãy bấm <strong>Cấp lại thẻ mới</strong>{' '}
+                    để thu hồi thẻ cũ và chuyển toàn bộ số dư sang thẻ mới.
                   </span>
                 </div>
               )}
@@ -231,10 +363,14 @@ export function AdminCustomersPage({
                 className="form-grid"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  void runAdmin(
-                    () => api('/api/admin/profile', 'POST', { cardId: card.cardId, name: editName, tier: editTier }),
-                    `Đã cập nhật hồ sơ cho ${editName} (${tierLabel(editTier)}).`
-                  );
+                  void runAdmin(async () => {
+                    const diff = await api<OverwriteResult>('/api/admin/profile', 'POST', {
+                      cardId: card.cardId,
+                      name: editName,
+                      tier: editTier,
+                    });
+                    setOverwriteDiff(diff);
+                  }, `Đã ghi đè hồ sơ cho ${editName} (${tierLabel(editTier)}).`);
                 }}
               >
                 <div className="field">
@@ -264,11 +400,11 @@ export function AdminCustomersPage({
                   className="btn btn-primary"
                   disabled={busy || card.revoked || card.pinLocked || card.reportedLost}
                 >
-                  <ShieldCheck size={15} /> Lưu thay đổi hồ sơ
+                  <ShieldCheck size={15} /> Ghi đè &amp; lưu hồ sơ lên thẻ
                 </button>
               </form>
 
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, paddingTop: 12, borderTop: '1px solid #f1dae2' }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, paddingTop: 12, borderTop: '1px solid rgba(225,29,104,0.12)' }}>
                 {card.pinLocked && !card.revoked && (
                   <button
                     type="button"
@@ -277,11 +413,11 @@ export function AdminCustomersPage({
                     onClick={() =>
                       void runAdmin(
                         () => api('/api/admin/unblock-pin', 'POST', { cardId: card.cardId }),
-                        'Đã mở khóa PIN thành công, giữ nguyên số dư và điểm.'
+                        'Đã giải bọc MK bằng khóa Admin, mở khóa PIN và giữ nguyên toàn bộ dữ liệu!'
                       )
                     }
                   >
-                    <Unlock size={14} /> Mở khóa PIN
+                    <Unlock size={14} /> Mở khóa PIN (Quên PIN)
                   </button>
                 )}
 
@@ -292,11 +428,12 @@ export function AdminCustomersPage({
                     disabled={busy}
                     onClick={() =>
                       void runAdmin(async () => {
-                        const created = await api<CardState>('/api/admin/cards/reissue', 'POST', {
+                        const res = await api<ReissueResult>('/api/admin/cards/reissue', 'POST', {
                           cardId: card.cardId,
                         });
-                        onSelectCard(created.cardId);
-                      }, 'Đã thu hồi thẻ cũ và cấp lại thẻ mới giữ nguyên số dư & ảnh!')
+                        setReissueDiff(res);
+                        onSelectCard(res.newCard.cardId);
+                      }, 'Đã thu hồi thẻ cũ và cấp lại thẻ mới thành công!')
                     }
                   >
                     <CreditCard size={14} /> Cấp lại thẻ mới
@@ -308,7 +445,7 @@ export function AdminCustomersPage({
         </section>
       </div>
 
-      {/* MODAL CẤP THẺ MỚI */}
+      {/* MODAL CẤP THẺ MỚI (CÓ CHỌN ĐƠN VỊ / CHI NHÁNH) */}
       {issueOpen && (
         <div className="modal-backdrop" onClick={() => setIssueOpen(false)}>
           <div className="modal-box" onClick={(e) => e.stopPropagation()}>
@@ -325,6 +462,7 @@ export function AdminCustomersPage({
                 void runAdmin(async () => {
                   const created = await api<CardState>('/api/admin/cards/issue', 'POST', {
                     name: newName,
+                    branchCode: newBranch,
                     tier: newTier,
                     limit: Number(newLimit),
                     pin: newPin,
@@ -332,9 +470,19 @@ export function AdminCustomersPage({
                   setNewName('');
                   setIssueOpen(false);
                   onSelectCard(created.cardId);
-                }, `Đã phát hành thẻ thành viên cho ${newName}.`);
+                }, `Đã phát hành thẻ ${newBranch} cho ${newName}.`);
               }}
             >
+              <div className="field">
+                <label htmlFor="m-branch">Đơn vị / Chi nhánh phát hành (4 ký tự đầu mã thẻ)</label>
+                <select id="m-branch" value={newBranch} onChange={(e) => setNewBranch(e.target.value)}>
+                  {branchOptions.map((b) => (
+                    <option key={b.code} value={b.code}>
+                      {b.code} — {b.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
               <div className="field">
                 <label htmlFor="m-name">Họ và tên khách hàng</label>
                 <input

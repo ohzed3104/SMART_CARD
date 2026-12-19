@@ -7,7 +7,6 @@ import {
   LayoutDashboard,
   LogOut,
   Receipt,
-  Scissors,
   ShieldCheck,
   Users,
   Wallet,
@@ -155,9 +154,7 @@ function App() {
 
       <aside>
         <div className="brand">
-          <div className="logo">
-            <Scissors size={20} />
-          </div>
+          <img src="/logo.jpg" alt="Rosé Salon" className="brand-logo-img" />
           <div>
             <b>Rosé Salon</b>
             <small>{isAdmin ? 'Cổng Quản trị' : 'Quầy Thu ngân'}</small>
@@ -316,6 +313,7 @@ function App() {
           <AdminCustomersPage
             card={adminData?.card ?? null}
             cards={adminData?.cards ?? []}
+            branches={adminData?.branches ?? []}
             photoVersion={photoVersion}
             onSelectCard={handleSelectCard}
             onPhotoUpdated={() => setPhotoVersion((v) => v + 1)}
@@ -338,6 +336,7 @@ function App() {
           <AdminTechnicalPage
             card={adminData?.card ?? null}
             cards={adminData?.cards ?? []}
+            ports={adminData?.ports ?? []}
             transactions={adminData?.transactions ?? []}
             postgresConnected={Boolean(adminData?.postgresConnected)}
             mirrorSource={adminData?.source || 'In-Memory'}

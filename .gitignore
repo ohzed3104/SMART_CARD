@@ -12,3 +12,5 @@
 /android-app/build/
 /android-app/app/build/
 /android-app/local.properties
+.idea/
+/android-app/.idea/

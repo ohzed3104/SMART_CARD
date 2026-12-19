@@ -57,7 +57,7 @@ final class PostgresMirror {
             st.execute("""
                     CREATE TABLE IF NOT EXISTS customer_card_mirror (
                       customer_id BIGINT PRIMARY KEY,
-                      card_id CHAR(32) NOT NULL UNIQUE,
+                      card_id VARCHAR(32) NOT NULL UNIQUE,
                       full_name VARCHAR(64) NOT NULL,
                       tier SMALLINT NOT NULL CHECK (tier BETWEEN 0 AND 2),
                       photo_path TEXT,
@@ -66,7 +66,7 @@ final class PostgresMirror {
             st.execute("""
                     CREATE TABLE IF NOT EXISTS wallet_transaction_mirror (
                       id BIGSERIAL PRIMARY KEY,
-                      card_id CHAR(32) NOT NULL,
+                      card_id VARCHAR(32) NOT NULL,
                       tx_id BIGINT NOT NULL,
                       instruction SMALLINT NOT NULL,
                       amount BIGINT,
@@ -88,23 +88,25 @@ final class PostgresMirror {
                     CREATE TABLE IF NOT EXISTS salon_bookings (
                       id VARCHAR(24) PRIMARY KEY,
                       customer_id BIGINT NOT NULL,
-                      card_id CHAR(32) NOT NULL,
+                      card_id VARCHAR(32) NOT NULL,
                       customer_name VARCHAR(64) NOT NULL,
                       services_json TEXT NOT NULL,
                       total_amount BIGINT NOT NULL,
                       eligible_amount BIGINT NOT NULL,
                       stylist VARCHAR(64) NOT NULL,
+                      branch_code VARCHAR(8) NOT NULL DEFAULT 'RS01',
                       appointment_time VARCHAR(40) NOT NULL,
                       status VARCHAR(20) NOT NULL,
                       note TEXT,
                       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
                     )""");
+            st.execute("ALTER TABLE salon_bookings ADD COLUMN IF NOT EXISTS branch_code VARCHAR(8) NOT NULL DEFAULT 'RS01'");
             st.execute("""
                     CREATE TABLE IF NOT EXISTS sepay_topup_orders (
                       id VARCHAR(24) PRIMARY KEY,
                       order_code VARCHAR(32) NOT NULL UNIQUE,
                       customer_id BIGINT NOT NULL,
-                      card_id CHAR(32) NOT NULL,
+                      card_id VARCHAR(32) NOT NULL,
                       amount BIGINT NOT NULL,
                       status VARCHAR(20) NOT NULL,
                       sepay_tx_id VARCHAR(64) UNIQUE,
@@ -193,16 +195,17 @@ final class PostgresMirror {
 
     void mirrorBooking(
             String id, long customerId, String cardId, String customerName, String servicesJson,
-            long totalAmount, long eligibleAmount, String stylist, String appointmentTime, String status, String note
+            long totalAmount, long eligibleAmount, String stylist, String branchCode, String appointmentTime, String status, String note
     ) {
         if (!connected) return;
         String sql = """
                 INSERT INTO salon_bookings
-                    (id, customer_id, card_id, customer_name, services_json, total_amount, eligible_amount, stylist, appointment_time, status, note)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, customer_id, card_id, customer_name, services_json, total_amount, eligible_amount, stylist, branch_code, appointment_time, status, note)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (id) DO UPDATE SET
                     status = EXCLUDED.status,
-                    card_id = EXCLUDED.card_id
+                    card_id = EXCLUDED.card_id,
+                    branch_code = EXCLUDED.branch_code
                 """;
         try (Connection conn = DriverManager.getConnection(url, user, password);
              PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -214,9 +217,10 @@ final class PostgresMirror {
             ps.setLong(6, totalAmount);
             ps.setLong(7, eligibleAmount);
             ps.setString(8, stylist);
-            ps.setString(9, appointmentTime);
-            ps.setString(10, status);
-            ps.setString(11, note);
+            ps.setString(9, branchCode == null || branchCode.isBlank() ? "RS01" : branchCode);
+            ps.setString(10, appointmentTime);
+            ps.setString(11, status);
+            ps.setString(12, note);
             ps.executeUpdate();
         } catch (Exception e) {
             markDisconnected(e);

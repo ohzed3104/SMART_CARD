@@ -140,7 +140,11 @@ public final class SimulatorSmoke {
         sw(card, 0x13, permanentPin, 0x9000);
         sw(card, 0x12, permanentPin, 0x9000);
         assertBytes(card.command(0x30, EMPTY).requireSuccess(), status);
-        System.out.println("[7] Khoa va mo khoa PIN: giu nguyen so du 5.000 dong va 1 diem");
+        byte[] recoveredProfile = card.command(0x21, EMPTY).requireSuccess();
+        assertBytes(Arrays.copyOfRange(recoveredProfile, 9, 9 + name.length), name);
+        byte[] cryptoSnap = card.command(0x23, EMPTY).requireSuccess();
+        check(cryptoSnap.length == 96, "Inspect crypto snapshot 96 bytes");
+        System.out.println("[7] Khoa va mo khoa PIN: giai boc MK Admin, giu nguyen ho so ma hoa, so du 5.000 dong va 1 diem");
 
         CommandAPDU[] previous = new CommandAPDU[1];
         SecureCard guarded = new SecureCard(cmd -> {

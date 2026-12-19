@@ -13,6 +13,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.SecureRandom;
+import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
@@ -30,6 +31,7 @@ import java.util.concurrent.atomic.AtomicLong;
 final class CardFleetService {
     private static final HexFormat HEX = HexFormat.of();
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss.SSS");
+    private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("yyyyMMdd");
     private static final byte[] BOOTSTRAP = HEX.parseHex("2b7e151628aed2a6abf7158809cf4f3c");
     private static final byte[] ROOT = HEX.parseHex("11111111111111111111111111111111");
     private static final byte[] ADMIN_ROOT = HEX.parseHex("22222222222222222222222222222222");
@@ -38,10 +40,14 @@ final class CardFleetService {
     private static final byte[] WRONG_PIN = "000000".getBytes(StandardCharsets.US_ASCII);
     private static final int DEFAULT_LIMIT = 1_000_000;
     private static final int MAX_HISTORY = 150;
-    private static final String PRIMARY_CARD_ID = "1234567890abcdef1234567890abcdef";
-    private static final String SECONDARY_CARD_ID = "abcdef1234567890abcdef1234567890";
     private static final Path PHOTO_DIR = Path.of("salon-data", "photos");
     private static final Path PENDING_DIR = Path.of(".demo-runtime", "pending");
+
+    static final List<BranchInfo> BRANCHES = List.of(
+            new BranchInfo("RS01", "Cơ sở 1 — Hà Nội"),
+            new BranchInfo("RS02", "Cơ sở 2 — TP.HCM"),
+            new BranchInfo("RS03", "Cơ sở 3 — Đà Nẵng")
+    );
 
     static final List<ServiceItem> CATALOG = List.of(
             new ServiceItem(1, "Gội dưỡng sinh thảo mộc", 1),
@@ -59,14 +65,15 @@ final class CardFleetService {
 
     private final Simulator sharedSimulator = new Simulator();
     private final AtomicInteger aidSeq = new AtomicInteger(1);
+    private final AtomicInteger cardOrderSeq = new AtomicInteger(0);
     private final Map<String, CardSlot> fleet = new LinkedHashMap<>();
     private final Deque<TxRecord> history = new ArrayDeque<>();
     private final AtomicInteger logSeq = new AtomicInteger(1);
     private final AtomicLong customerSeq = new AtomicLong(22);
-    private final SecureRandom random = new SecureRandom();
     private final PostgresMirror postgres;
 
-    private String activeCardId = PRIMARY_CARD_ID;
+    private String primaryCardId;
+    private String activeCardId;
     private List<ApduStep> activeTrace = new ArrayList<>();
 
     CardFleetService(PostgresMirror postgres) {
@@ -144,16 +151,64 @@ final class CardFleetService {
         activeTrace = new ArrayList<>();
     }
 
+    /** Generates structured 16-byte ASCII Card ID: <UNIT 4B><YYYYMMDD 8B><SEQ 4B>, e.g. RS01202612190001. */
+    private String generateStructuredCardId(String branchCode) {
+        String unit = normalizeBranch(branchCode);
+        String datePart = LocalDate.now().format(DATE_FMT);
+        String candidate;
+        do {
+            int seq = cardOrderSeq.incrementAndGet();
+            candidate = unit + datePart + String.format("%04d", seq % 10000);
+        } while (fleet.containsKey(candidate));
+        return candidate;
+    }
+
+    private static String normalizeBranch(String branchCode) {
+        if (branchCode == null || branchCode.isBlank()) return "RS01";
+        String clean = branchCode.trim().toUpperCase().replaceAll("[^A-Z0-9]", "");
+        if (clean.length() < 4) clean = (clean + "0000").substring(0, 4);
+        return clean.substring(0, 4);
+    }
+
+    synchronized String activeCardId() {
+        return activeCardId;
+    }
+
+    synchronized byte[] transmitRawOnSimulator(byte[] cmdBytes) {
+        return sharedSimulator.transmitCommand(cmdBytes);
+    }
+
+    CardState authenticateViaExternalTransport(String cardId, int role, SecureCard.Transport transport) throws Exception {
+        CardSlot slot;
+        byte[] aidBytes;
+        synchronized (this) {
+            slot = resolveSlot(cardId);
+            aidBytes = slot.aidBytes;
+        }
+        byte[] key = (role == 2) ? ADMIN_ROOT : ROOT;
+        SecureCard external = new SecureCard(transport, aidBytes);
+        long start = System.nanoTime();
+        external.authenticate(role == 2 ? 2 : 1, key);
+        synchronized (this) {
+            record(slot, "PORT_AUTH", role == 2 ? "ADMIN" : "TERMINAL", "0x11",
+                    "Xác thực 2 chiều qua cổng TCP đầu đọc ảo (Role " + (role == 2 ? "ADMIN" : "TERMINAL") + ")",
+                    null, null, slot.lastBalance, slot.lastBalance, slot.lastPoints, slot.lastPoints,
+                    true, 0x9000, elapsed(start), "admin", "Chủ Salon", null, null, null);
+            return toCardState(slot);
+        }
+    }
+
     synchronized void ensureInitialized() throws Exception {
         if (!fleet.isEmpty()) return;
-        initSlot(PRIMARY_CARD_ID, 21L, "Nguyễn Minh Anh", 0, DEFAULT_LIMIT, DEFAULT_USER_PIN);
-        initSlot(SECONDARY_CARD_ID, 22L, "Trần Gia Huy", 1, DEFAULT_LIMIT, DEFAULT_USER_PIN);
-        // Pre-seed secondary card with 150k top-up & 25k payment so multi-card dashboard has rich data
-        CardSlot second = fleet.get(SECONDARY_CARD_ID);
+        primaryCardId = generateStructuredCardId("RS01");
+        String secondId = generateStructuredCardId("RS02");
+        initSlot(primaryCardId, 21L, "Nguyễn Minh Anh", 0, DEFAULT_LIMIT, DEFAULT_USER_PIN);
+        initSlot(secondId, 22L, "Trần Gia Huy", 1, DEFAULT_LIMIT, DEFAULT_USER_PIN);
+        CardSlot second = fleet.get(secondId);
         if (second != null) {
             seedSecondaryCard(second);
         }
-        activeCardId = PRIMARY_CARD_ID;
+        activeCardId = primaryCardId;
     }
 
     private void seedSecondaryCard(CardSlot slot) throws Exception {
@@ -196,7 +251,10 @@ final class CardFleetService {
         byte[] install = ByteBuffer.allocate(19).put((byte) 0).put((byte) 0).put((byte) 16).put(BOOTSTRAP).array();
         sharedSimulator.installApplet(aid, SalonApplet.class, install, (short) 0, (byte) install.length);
 
-        byte[] cardIdBytes = HEX.parseHex(cardIdHex);
+        byte[] cardIdBytes = cardIdHex.getBytes(StandardCharsets.US_ASCII);
+        if (cardIdBytes.length != 16) {
+            throw new IllegalArgumentException("Mã thẻ cấu trúc phải đúng 16 byte ASCII");
+        }
         selectSlot(slot);
         slot.card.authenticate(0, BOOTSTRAP);
         ByteBuffer cfg = ByteBuffer.allocate(54 + 6 * CATALOG.size())
@@ -246,7 +304,7 @@ final class CardFleetService {
 
     private CardSlot resolveSlot(String cardId) throws Exception {
         ensureInitialized();
-        String target = (cardId == null || cardId.isBlank()) ? activeCardId : cardId.trim().toLowerCase();
+        String target = (cardId == null || cardId.isBlank()) ? activeCardId : cardId.trim().toUpperCase().replace("-", "");
         CardSlot slot = fleet.get(target);
         if (slot == null) {
             throw new IllegalArgumentException("Không tìm thấy thẻ ảo: " + target);
@@ -256,10 +314,10 @@ final class CardFleetService {
 
     synchronized CardState reset(String cardId, String actorId, String actorName) throws Exception {
         ensureInitialized();
-        String target = (cardId == null || cardId.isBlank()) ? activeCardId : cardId.trim().toLowerCase();
+        String target = (cardId == null || cardId.isBlank()) ? activeCardId : cardId.trim().toUpperCase().replace("-", "");
         CardSlot existing = fleet.get(target);
         long custNum = existing != null ? existing.customerNum : 21L;
-        String defaultName = PRIMARY_CARD_ID.equals(target)
+        String defaultName = target.equals(primaryCardId)
                 ? "Nguyễn Minh Anh"
                 : existing != null ? existing.name : "Khách demo";
         int defaultTier = existing != null ? existing.tier : 0;
@@ -279,6 +337,12 @@ final class CardFleetService {
     synchronized CardState issueCard(
             String fullName, int tier, int limit, String pin, String actorId, String actorName
     ) throws Exception {
+        return issueCard(fullName, "RS01", tier, limit, pin, actorId, actorName);
+    }
+
+    synchronized CardState issueCard(
+            String fullName, String branchCode, int tier, int limit, String pin, String actorId, String actorName
+    ) throws Exception {
         ensureInitialized();
         if (fullName == null || fullName.isBlank()) throw new IllegalArgumentException("Họ tên không được để trống");
         byte[] nameBytes = fullName.trim().getBytes(StandardCharsets.UTF_8);
@@ -290,58 +354,78 @@ final class CardFleetService {
 
         long start = System.nanoTime();
         beginTrace();
-        byte[] rawId = new byte[16];
-        String newId;
-        do {
-            random.nextBytes(rawId);
-            newId = HEX.formatHex(rawId);
-        } while (fleet.containsKey(newId));
-
+        String newId = generateStructuredCardId(branchCode);
         long custNum = customerSeq.incrementAndGet();
         CardSlot created = initSlot(newId, custNum, fullName.trim(), tier, limit, finalPin);
         activeCardId = created.cardId;
         CardState state = toCardState(created);
         record(created, "ISSUE_CARD", "BOOTSTRAP+ADMIN", "0x1F",
-                "Phát hành thẻ ảo mới cho " + created.name + " (" + tierLabel(tier) + ")",
+                "Phát hành thẻ " + formatCardId(newId) + " cho " + created.name + " (" + tierLabel(tier) + ")",
                 null, null, 0, 0, 0, 0, true, 0x9000, elapsed(start),
                 actorId, actorName, null, null, null);
         return state;
     }
 
-    synchronized CardState reissueCard(String oldCardId, String actorId, String actorName) throws Exception {
+    synchronized ReissueResult reissueCardWithDiff(String oldCardId, String branchCode, String actorId, String actorName) throws Exception {
         CardSlot oldSlot = resolveSlot(oldCardId);
         if (oldSlot.revoked) throw new IllegalStateException("Thẻ này đã bị thu hồi trước đó");
         long start = System.nanoTime();
         beginTrace();
-        // Read verified state from old card (works even if PIN locked via Admin 0x30)
         CardState oldState = readStateInternal(oldSlot, false);
+        CryptoSnapshot oldCrypto = inspectCryptoInternal(oldSlot);
         oldSlot.revoked = true;
+        CardState oldRevoked = toCardState(oldSlot);
 
-        byte[] rawId = new byte[16];
-        String newId;
-        do {
-            random.nextBytes(rawId);
-            newId = HEX.formatHex(rawId);
-        } while (fleet.containsKey(newId));
+        String unit = (branchCode == null || branchCode.isBlank()) ? oldSlot.cardId.substring(0, 4) : branchCode;
+        String newId = generateStructuredCardId(unit);
 
         CardSlot newSlot = initSlot(newId, oldSlot.customerNum, oldSlot.name, oldSlot.tier, oldSlot.limit, DEFAULT_USER_PIN);
         newSlot.photoPath = oldSlot.photoPath;
         if (oldState.balance() > 0) {
+            selectSlot(newSlot);
             newSlot.card.authenticate(1, ROOT);
             verifyPinInternal(newSlot, newSlot.currentPin);
             long tx1 = readStatusTx(newSlot) + 1;
             newSlot.card.command(0x31, ByteBuffer.allocate(12).putLong(tx1).putInt(oldState.balance()).array()).requireSuccess();
             readStateOnOpenSession(newSlot);
         }
+        CryptoSnapshot newCrypto = inspectCryptoInternal(newSlot);
         activeCardId = newSlot.cardId;
-        CardState state = toCardState(newSlot);
+        CardState newState = toCardState(newSlot);
         postgres.mirrorCard(newSlot.customerNum, newSlot.cardId, newSlot.name, newSlot.tier, newSlot.photoPath);
         record(newSlot, "REISSUE_CARD", "ADMIN", "0x1F",
-                "Cấp lại thẻ cho " + newSlot.name + " (thu hồi thẻ cũ " + oldSlot.cardId.substring(0, 8) + "…, chuyển số dư " + oldState.balance() + " ₫)",
+                "Cấp lại thẻ " + formatCardId(newId) + " (thu hồi " + formatCardId(oldSlot.cardId) + ", chuyển số dư " + oldState.balance() + " ₫)",
                 oldState.balance() > 0 ? oldState.balance() : null, null,
-                0, state.balance(), 0, state.points(), true, 0x9000, elapsed(start),
+                0, newState.balance(), 0, newState.points(), true, 0x9000, elapsed(start),
                 actorId, actorName, null, null, null);
-        return state;
+        return new ReissueResult(oldRevoked, newState, oldCrypto, newCrypto);
+    }
+
+    synchronized CryptoSnapshot inspectCrypto(String cardId) throws Exception {
+        CardSlot slot = resolveSlot(cardId);
+        beginTrace();
+        return inspectCryptoInternal(slot);
+    }
+
+    private CryptoSnapshot inspectCryptoInternal(CardSlot slot) throws Exception {
+        selectSlot(slot);
+        slot.card.authenticate(2, ADMIN_ROOT);
+        byte[] raw = slot.card.command(0x23, new byte[0]).requireSuccess();
+        return new CryptoSnapshot(
+                slot.cardId,
+                HEX.formatHex(raw, 0, 16).toUpperCase(),
+                HEX.formatHex(raw, 16, 32).toUpperCase(),
+                HEX.formatHex(raw, 32, 48).toUpperCase(),
+                HEX.formatHex(raw, 48, 64).toUpperCase(),
+                HEX.formatHex(raw, 64, 96).toUpperCase()
+        );
+    }
+
+    private static String formatCardId(String id) {
+        if (id != null && id.length() == 16) {
+            return id.substring(0, 4) + "-" + id.substring(4, 12) + "-" + id.substring(12, 16);
+        }
+        return id;
     }
 
     synchronized CardState state(String cardId) throws Exception {
@@ -542,7 +626,7 @@ final class CardFleetService {
         return after;
     }
 
-    synchronized CardState updateProfile(
+    synchronized OverwriteResult updateProfileWithDiff(
             String cardId, String newName, int newTier, String actorId, String actorName
     ) throws Exception {
         CardSlot slot = resolveSlot(cardId);
@@ -554,25 +638,29 @@ final class CardFleetService {
         if (slot.pinLocked) throw new IOException("Thẻ đang bị khóa PIN. Hãy mở khóa trước khi cập nhật hồ sơ.");
         long start = System.nanoTime();
         beginTrace();
+        CardState before = toCardState(slot);
+        CryptoSnapshot cryptoBefore = inspectCryptoInternal(slot);
+
         selectSlot(slot);
         slot.card.authenticate(2, ADMIN_ROOT);
-        verifyPinWithInput(slot, null, "UPDATE_PROFILE", "Cập nhật hồ sơ", null, null, start, actorId, actorName, null, null, null);
+        verifyPinWithInput(slot, null, "UPDATE_PROFILE", "Ghi đè hồ sơ", null, null, start, actorId, actorName, null, null, null);
         byte[] payload = ByteBuffer.allocate(nameBytes.length + 2)
                 .put((byte) nameBytes.length).put(nameBytes).put((byte) newTier).array();
         SecureCard.Reply reply = slot.card.command(0x22, payload);
         if (reply.status() != SecureCard.OK) {
-            record(slot, "UPDATE_PROFILE", "ADMIN", "0x22", "Cập nhật hồ sơ thất bại", null, null,
+            record(slot, "UPDATE_PROFILE", "ADMIN", "0x22", "Ghi đè hồ sơ thất bại", null, null,
                     slot.lastBalance, slot.lastBalance, slot.lastPoints, slot.lastPoints, false, reply.status(), elapsed(start),
                     actorId, actorName, null, null, null);
             throw new IOException(explainSw(reply.status()));
         }
         CardState after = readStateInternal(slot, true);
+        CryptoSnapshot cryptoAfter = inspectCryptoInternal(slot);
         postgres.mirrorCard(slot.customerNum, slot.cardId, slot.name, slot.tier, slot.photoPath);
         record(slot, "UPDATE_PROFILE", "ADMIN", "0x22",
-                "Cập nhật hồ sơ: " + after.name() + " (" + tierLabel(after.tier()) + ")",
+                "Ghi đè hồ sơ: " + before.name() + " → " + after.name() + " (" + tierLabel(after.tier()) + ")",
                 null, null, after.balance(), after.balance(), after.points(), after.points(), true, 0x9000, elapsed(start),
                 actorId, actorName, null, null, null);
-        return after;
+        return new OverwriteResult(before, after, cryptoBefore, cryptoAfter);
     }
 
     synchronized CardState uploadPhoto(
@@ -1024,7 +1112,7 @@ final class CardFleetService {
         for (TxRecord tx : history) {
             if (ownedCardIds.contains(tx.cardId())) {
                 if ("CREDIT".equals(tx.type()) || "DEBIT".equals(tx.type()) || "REDEEM".equals(tx.type())
-                        || "REPORT_LOST".equals(tx.type()) || "REISSUE_CARD".equals(tx.type())) {
+                        || "CHANGE_PIN".equals(tx.type()) || "REPORT_LOST".equals(tx.type()) || "REISSUE_CARD".equals(tx.type())) {
                     out.add(tx);
                 }
             }
@@ -1135,9 +1223,11 @@ final class CardFleetService {
         while (history.size() > MAX_HISTORY) history.removeLast();
     }
 
-    private static void clearPendingFile(String cardIdHex) {
+    private static void clearPendingFile(String cardId) {
         try {
-            Files.deleteIfExists(PENDING_DIR.resolve(cardIdHex + ".pending"));
+            Files.deleteIfExists(PENDING_DIR.resolve(cardId + ".pending"));
+            String hexId = HEX.formatHex(cardId.getBytes(StandardCharsets.US_ASCII));
+            Files.deleteIfExists(PENDING_DIR.resolve(hexId + ".pending"));
         } catch (IOException ignored) {
         }
     }
@@ -1199,6 +1289,7 @@ final class CardFleetService {
             case 0x20 -> "ENROLL";
             case 0x21 -> "READ_PROFILE";
             case 0x22 -> "UPDATE_PROFILE";
+            case 0x23 -> "INSPECT_CRYPTO";
             case 0x30 -> "WALLET_STATUS";
             case 0x31 -> "CREDIT";
             case 0x32 -> "DEBIT";
@@ -1223,6 +1314,31 @@ final class CardFleetService {
             default -> "Lỗi từ thẻ (SW %04X)".formatted(sw);
         };
     }
+
+    record BranchInfo(String code, String name) {}
+
+    record CryptoSnapshot(
+            String cardId,
+            String pinSaltHex,
+            String wrappedMkUserHex,
+            String wrappedMkAdminHex,
+            String profileIvHex,
+            String encryptedProfileHex
+    ) {}
+
+    record OverwriteResult(
+            CardState before,
+            CardState after,
+            CryptoSnapshot cryptoBefore,
+            CryptoSnapshot cryptoAfter
+    ) {}
+
+    record ReissueResult(
+            CardState oldCard,
+            CardState newCard,
+            CryptoSnapshot oldCrypto,
+            CryptoSnapshot newCrypto
+    ) {}
 
     record ServiceItem(int id, String name, int points) {}
 
