@@ -114,6 +114,21 @@ final class PostgresMirror {
                       created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                       paid_at TIMESTAMPTZ
                     )""");
+            st.execute("ALTER TABLE customer_card_mirror ALTER COLUMN card_id TYPE VARCHAR(32) USING trim(card_id)");
+            st.execute("ALTER TABLE wallet_transaction_mirror ALTER COLUMN card_id TYPE VARCHAR(32) USING trim(card_id)");
+            st.execute("ALTER TABLE salon_bookings ALTER COLUMN card_id TYPE VARCHAR(32) USING trim(card_id)");
+            st.execute("ALTER TABLE sepay_topup_orders ALTER COLUMN card_id TYPE VARCHAR(32) USING trim(card_id)");
+        }
+    }
+
+    /** Clears stale simulator mirror rows when a fresh in-memory jCardSim session starts so DB matches live chip 1:1. */
+    void resetMirrorForFreshSession() {
+        if (!connected) return;
+        try (Connection conn = DriverManager.getConnection(url, user, password);
+             Statement st = conn.createStatement()) {
+            st.execute("TRUNCATE TABLE wallet_transaction_mirror, salon_bookings, sepay_topup_orders, customer_card_mirror, customer_accounts RESTART IDENTITY");
+        } catch (Exception e) {
+            markDisconnected(e);
         }
     }
 
@@ -237,6 +252,7 @@ final class PostgresMirror {
                     (id, order_code, customer_id, card_id, amount, status, sepay_tx_id, qr_url, paid_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 'PAID' THEN now() ELSE NULL END)
                 ON CONFLICT (id) DO UPDATE SET
+                    card_id = EXCLUDED.card_id,
                     status = EXCLUDED.status,
                     sepay_tx_id = COALESCE(EXCLUDED.sepay_tx_id, sepay_topup_orders.sepay_tx_id),
                     paid_at = CASE WHEN EXCLUDED.status = 'PAID' THEN COALESCE(sepay_topup_orders.paid_at, now()) ELSE sepay_topup_orders.paid_at END

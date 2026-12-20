@@ -87,26 +87,32 @@ fun HomeScreen(
     val upcomingBooking = dashboard.bookings.firstOrNull { it.status == "CONFIRMED" }
     val targetPts = tierTargetPoints(card.tier)
 
-    val combos = remember {
+    val combos = remember(dashboard.serviceMenu) {
+        fun comboPriceTag(ids: List<Int>): String {
+            val items = dashboard.serviceMenu.filter { it.id in ids }
+            val price = items.sumOf { it.price }
+            val pts = items.filter { it.eligibleForPoints }.sumOf { it.price } / 10_000
+            return "${formatMoney(price)} · +${pts}đ"
+        }
         listOf(
             FeaturedCombo(
                 "Combo Thư Giãn Hoàng Gia",
                 "Cắt tạo kiểu + Gội dưỡng sinh thảo dược",
-                "210.000 ₫ · +21đ",
+                comboPriceTag(listOf(1, 2)),
                 listOf(1, 2),
                 listOf(Color(0xFFFFE4EC), Color(0xFFFFF5F8))
             ),
             FeaturedCombo(
                 "Phục Hồi Bóng Mượt Collagen",
                 "Phục hồi chuyên sâu + Sấy tạo kiểu",
-                "320.000 ₫ · +32đ",
+                comboPriceTag(listOf(4)),
                 listOf(4),
                 listOf(Color(0xFFFFFBEB), Color(0xFFFEF3C7))
             ),
             FeaturedCombo(
                 "Uốn / Nhuộm Thời Trang",
                 "Tư vấn màu tôn da + Dưỡng khóa màu",
-                "480.000 ₫ · +48đ",
+                comboPriceTag(listOf(3)),
                 listOf(3),
                 listOf(Color(0xFFFCE7F3), Color(0xFFF5D0FE))
             )

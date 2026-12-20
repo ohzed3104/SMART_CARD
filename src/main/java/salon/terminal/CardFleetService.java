@@ -200,6 +200,7 @@ final class CardFleetService {
 
     synchronized void ensureInitialized() throws Exception {
         if (!fleet.isEmpty()) return;
+        postgres.resetMirrorForFreshSession();
         primaryCardId = generateStructuredCardId("RS01");
         String secondId = generateStructuredCardId("RS02");
         initSlot(primaryCardId, 21L, "Nguyễn Minh Anh", 0, DEFAULT_LIMIT, DEFAULT_USER_PIN);
@@ -388,6 +389,7 @@ final class CardFleetService {
             long tx1 = readStatusTx(newSlot) + 1;
             newSlot.card.command(0x31, ByteBuffer.allocate(12).putLong(tx1).putInt(oldState.balance()).array()).requireSuccess();
             readStateOnOpenSession(newSlot);
+            postgres.mirrorTransaction(newSlot.cardId, tx1, 0x31, oldState.balance(), 0, 0x9000);
         }
         CryptoSnapshot newCrypto = inspectCryptoInternal(newSlot);
         activeCardId = newSlot.cardId;
