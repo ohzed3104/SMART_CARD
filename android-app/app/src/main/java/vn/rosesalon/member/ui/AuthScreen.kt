@@ -295,7 +295,7 @@ fun AuthScreen(
                     OutlinedTextField(
                         value = serverUrlInput,
                         onValueChange = { serverUrlInput = it },
-                        label = { Text("URL Backend API") },
+                        label = { Text("Địa chỉ máy chủ") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp)
@@ -315,7 +315,7 @@ fun AuthScreen(
             dismissButton = {
                 TextButton(onClick = {
                     serverUrlInput = "http://10.0.2.2:8081"
-                }) { Text("Mặc định Emulator") }
+                }) { Text("Mặc định máy ảo") }
             }
         )
     }

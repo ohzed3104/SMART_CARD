@@ -106,7 +106,11 @@ function App() {
     fetchData(undefined, session).catch((e) => {
       pushToast('err', e instanceof Error ? e.message : 'Không tải được dữ liệu');
     });
+    const syncTimer = window.setInterval(() => {
+      void fetchData(undefined, session).catch(() => {});
+    }, 5000);
     return () => {
+      window.clearInterval(syncTimer);
       if (tapTimer.current) window.clearTimeout(tapTimer.current);
     };
   }, [session, fetchData, pushToast]);

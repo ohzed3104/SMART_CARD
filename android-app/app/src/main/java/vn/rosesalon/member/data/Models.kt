@@ -159,3 +159,13 @@ fun estimateDurationMinutes(serviceId: Int): Int = when (serviceId) {
     5 -> 45
     else -> 30
 }
+
+fun txTypeLabel(type: String): String = when (type) {
+    "CREDIT" -> "Nạp tiền vào thẻ"
+    "DEBIT" -> "Thanh toán dịch vụ"
+    "REDEEM" -> "Đổi điểm thưởng"
+    "CHANGE_PIN" -> "Đổi mã PIN"
+    "REPORT_LOST" -> "Báo mất & Khóa thẻ"
+    "REISSUE_CARD" -> "Cấp lại thẻ mới"
+    else -> "Giao dịch thẻ"
+}

@@ -97,7 +97,7 @@ fun ProfileScreen(
                 api.uploadPhoto(dataUrl)
                 onPhotoUpdated()
                 onRefresh()
-                onMessage("Đã cập nhật ảnh đại diện! Ảnh mới đã đồng bộ lên quầy POS và Admin.")
+                onMessage("Đã cập nhật ảnh đại diện mới thành công!")
             } catch (e: Exception) {
                 onMessage(e.message ?: "Không thể tải ảnh đại diện lên")
             } finally {
@@ -195,13 +195,13 @@ fun ProfileScreen(
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Rounded.Shield, contentDescription = null, tint = RosePrimary, modifier = Modifier.size(20.dp))
-                    Text("Trung tâm bảo mật chip Java Card", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = RoseText)
+                    Text("Bảo mật thẻ thành viên", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = RoseText)
                 }
                 InfoRow("Hạng thành viên", tierLabel(card.tier))
                 HorizontalDivider(color = RoseBorder.copy(alpha = 0.65f))
                 InfoRow("Chi nhánh phát hành", branchDisplayName(card.cardId.take(4)))
                 HorizontalDivider(color = RoseBorder.copy(alpha = 0.65f))
-                InfoRow("Bảo vệ khóa chip", "AES-128-CBC + Dual Key Wrapping")
+                InfoRow("Tiêu chuẩn bảo mật", "Mã hóa đa lớp chuẩn ngân hàng")
                 HorizontalDivider(color = RoseBorder.copy(alpha = 0.65f))
                 InfoRow("Số lượt thử PIN còn lại", "${card.pinTriesRemaining} / 3 lần")
                 HorizontalDivider(color = RoseBorder.copy(alpha = 0.65f))
@@ -229,7 +229,7 @@ fun ProfileScreen(
                 ) {
                     Icon(Icons.Rounded.Key, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
-                    Text("Đổi mã PIN thẻ (APDU 0x13)", fontWeight = FontWeight.Bold)
+                    Text("Đổi mã PIN bảo mật", fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -277,11 +277,11 @@ fun ProfileScreen(
         AlertDialog(
             onDismissRequest = { if (!pinBusy) showChangePinDialog = false },
             containerColor = RoseSurface,
-            title = { Text("Đổi mã PIN thẻ (0x13)", fontWeight = FontWeight.Bold) },
+            title = { Text("Đổi mã PIN bảo mật", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "Chip sẽ xác thực PIN cũ, sinh pinSalt mới và bọc lại Master Key bằng KDF(PIN mới). Dữ liệu hồ sơ và số dư được giữ nguyên.",
+                        "Nhập mã PIN hiện tại và mã PIN mới gồm 6 chữ số để bảo vệ số dư thẻ của bạn. Hồ sơ và điểm thưởng được giữ nguyên.",
                         fontSize = 12.5.sp,
                         color = RoseTextSub
                     )
@@ -343,7 +343,7 @@ fun ProfileScreen(
                                 api.changePin(oldPin, newPin)
                                 showChangePinDialog = false
                                 onRefresh()
-                                onMessage("Đổi mã PIN thành công! Chip đã bọc lại Master Key bằng PIN mới.")
+                                onMessage("Đổi mã PIN thành công!")
                             } catch (e: Exception) {
                                 pinErr = e.message ?: "Đổi PIN thất bại"
                                 onRefresh()

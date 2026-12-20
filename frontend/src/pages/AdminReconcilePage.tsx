@@ -191,7 +191,7 @@ export function AdminReconcilePage({ stats, transactions, sepayOrders, onRefresh
                 <QrCode size={18} color="#d6336c" /> Lịch sử nạp tự động SePay (từ App Khách hàng)
               </h3>
               <p className="panel-sub">
-                Khi khách chuyển khoản đúng mã QR, SePay tự bắn Webhook cộng tiền vào thẻ.
+                Khi khách chuyển khoản đúng mã QR, hệ thống SePay tự động xác nhận và cộng tiền vào thẻ.
               </p>
             </div>
           </div>
@@ -241,7 +241,7 @@ export function AdminReconcilePage({ stats, transactions, sepayOrders, onRefresh
                             disabled={busy}
                             onClick={() => void simulateSepayPaid(o)}
                           >
-                            <CheckCircle2 size={14} /> Xác nhận Webhook
+                            <CheckCircle2 size={14} /> Xác nhận đã nhận tiền
                           </button>
                         ) : (
                           <span className="mono" style={{ fontSize: 12, color: '#988696' }}>

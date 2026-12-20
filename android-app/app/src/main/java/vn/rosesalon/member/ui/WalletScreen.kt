@@ -135,7 +135,7 @@ fun WalletScreen(
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("Nạp tiền tự động qua SePay VietQR", fontWeight = FontWeight.Bold, fontSize = 15.5.sp, color = RoseText)
                         Text(
-                            "Quét mã QR chuyển khoản đúng nội dung, tiền sẽ tự động cộng thẳng vào chip thẻ trong 2–5 giây.",
+                            "Quét mã QR chuyển khoản đúng nội dung, tiền sẽ tự động cộng vào thẻ thành viên sau 2–5 giây.",
                             fontSize = 12.5.sp,
                             color = RoseTextSub
                         )
@@ -374,7 +374,7 @@ fun WalletScreen(
                                     )
                                 } else {
                                     Text(
-                                        tx.type,
+                                        txTypeLabel(tx.type),
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = RosePrimary
@@ -408,7 +408,7 @@ fun WalletScreen(
                         contentDescription = null,
                         tint = if (receipt.ok) RoseOk else RoseDanger
                     )
-                    Text("Biên lai điện tử Java Card", fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = RoseText)
+                    Text("Biên lai giao dịch điện tử", fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = RoseText)
                 }
                 if (receipt.amount != null) {
                     val isCredit = receipt.type == "CREDIT"
@@ -422,13 +422,13 @@ fun WalletScreen(
                 HorizontalDivider(color = RoseBorder)
                 ReceiptRow("Nội dung", receipt.description)
                 ReceiptRow("Thời gian", receipt.time)
-                ReceiptRow("Loại / APDU", "${receipt.type} (${receipt.ins ?: "—"})")
+                ReceiptRow("Loại giao dịch", txTypeLabel(receipt.type))
                 ReceiptRow("Số dư trước → sau", "${formatMoney(receipt.balanceBefore)} → ${formatMoney(receipt.balanceAfter)}")
                 ReceiptRow("Điểm trước → sau", "${receipt.pointsBefore}đ → ${receipt.pointsAfter}đ")
                 if (!receipt.receiptCode.isNullOrBlank()) ReceiptRow("Mã phiếu", receipt.receiptCode)
                 if (!receipt.paymentMethod.isNullOrBlank()) ReceiptRow("Hình thức", receipt.paymentMethod)
                 if (!receipt.actorName.isNullOrBlank()) ReceiptRow("Thực hiện bởi", receipt.actorName)
-                ReceiptRow("Trạng thái chip", receipt.statusWord ?: if (receipt.ok) "SW 9000" else "Lỗi")
+                ReceiptRow("Trạng thái", if (receipt.ok) "Thành công" else "Không thành công")
                 Spacer(Modifier.height(6.dp))
                 Button(
                     onClick = { selectedTx = null },

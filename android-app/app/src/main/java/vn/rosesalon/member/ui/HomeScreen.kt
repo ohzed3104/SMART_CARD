@@ -259,7 +259,7 @@ fun HomeScreen(
                             color = cardTextColor
                         )
                         Text(
-                            "Chạm vào thẻ để lật xem mã QR & bảo mật chip",
+                            "Chạm vào thẻ để lật xem mã QR tại quầy",
                             fontSize = 11.sp,
                             color = cardTextColor.copy(alpha = 0.72f)
                         )
@@ -308,7 +308,7 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("MẶT SAU · BẢO MẬT CHIP", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = cardTextColor)
+                        Text("THÔNG TIN THẺ THÀNH VIÊN", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = cardTextColor)
                         Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = cardTextColor, modifier = Modifier.size(18.dp))
                     }
                     Row(
@@ -320,7 +320,7 @@ fun HomeScreen(
                             Text("Chi nhánh cấp:", fontSize = 11.sp, color = cardTextColor.copy(alpha = 0.75f))
                             Text(branchDisplayName(card.cardId.take(4)), fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = cardTextColor)
                             Spacer(Modifier.height(2.dp))
-                            Text("Mã hóa: AES-128-CBC + Dual Wrap", fontSize = 11.sp, color = cardTextColor.copy(alpha = 0.85f))
+                            Text("Bảo mật: Thẻ mã hóa an toàn", fontSize = 11.sp, color = cardTextColor.copy(alpha = 0.85f))
                             Text("Lượt PIN còn: ${card.pinTriesRemaining}/3", fontSize = 11.sp, color = cardTextColor.copy(alpha = 0.85f))
                         }
                         Surface(
@@ -520,7 +520,7 @@ fun HomeScreen(
                                     fontSize = 13.5.sp
                                 )
                             } else {
-                                Text(tx.type, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = RosePrimary)
+                                Text(txTypeLabel(tx.type), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = RosePrimary)
                             }
                         }
                     }

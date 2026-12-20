@@ -25,6 +25,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import vn.rosesalon.member.data.CustomerDashboard
 import vn.rosesalon.member.data.CustomerSession
@@ -63,7 +64,7 @@ private fun RoseMemberApp() {
     var initialWalletSubTab by remember { mutableIntStateOf(0) }
     var photoVersion by remember { mutableIntStateOf(0) }
 
-    suspend fun loadDashboard() {
+    suspend fun loadDashboard(silent: Boolean = false) {
         try {
             dashboard = api.dashboard()
         } catch (e: Exception) {
@@ -73,7 +74,7 @@ private fun RoseMemberApp() {
                 api.token = null
                 session = null
                 dashboard = null
-            } else {
+            } else if (!silent) {
                 snackbarHostState.showSnackbar(msg)
             }
         }
@@ -83,6 +84,16 @@ private fun RoseMemberApp() {
         if (session != null) {
             api.token = session?.token
             loadDashboard()
+            while (true) {
+                delay(5000)
+                loadDashboard(silent = true)
+            }
+        }
+    }
+
+    LaunchedEffect(currentTab) {
+        if (session != null && dashboard != null) {
+            loadDashboard(silent = true)
         }
     }
 
