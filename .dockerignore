@@ -1,0 +1,11 @@
+.git
+.idea
+.demo-runtime
+.env
+target
+target_test-classes
+salon-data
+android-app
+frontend/node_modules
+frontend/dist
+*.pending

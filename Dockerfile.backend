@@ -1,0 +1,22 @@
+# Stage 1: Build Java Card Applet & Backend Server
+FROM maven:3.9-eclipse-temurin-17 AS builder
+WORKDIR /build
+COPY pom.xml .
+RUN mvn -q -B dependency:go-offline
+COPY src ./src
+RUN mvn -q -B -DskipTests compile dependency:copy-dependencies -DoutputDirectory=target/lib
+
+# Stage 2: Lightweight Java 17 JRE Runtime
+FROM eclipse-temurin:17-jre-alpine
+WORKDIR /app
+RUN apk add --no-cache curl
+COPY --from=builder /build/target/classes ./target/classes
+COPY --from=builder /build/target/lib ./target/lib
+RUN mkdir -p /app/salon-data
+
+EXPOSE 8081 9025 9026 9027 9028 9029 9030
+
+HEALTHCHECK --interval=5s --timeout=3s --retries=12 \
+  CMD curl -fsS http://127.0.0.1:8081/api/health || exit 1
+
+ENTRYPOINT ["java", "-cp", "target/classes:target/lib/*", "salon.terminal.DemoServer", "8081"]

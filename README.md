@@ -36,7 +36,20 @@ Bài demo chạy hoàn toàn trên máy bằng thẻ ảo jCardSim và cổng TC
 
 ## 2. Chạy nhanh
 
-Mở PowerShell tại thư mục chứa `pom.xml`:
+### Cách 1: Chạy trọn gói 1 lệnh bằng Docker (Khuyên dùng — không cần cài JDK/Maven/Node.js)
+
+```powershell
+docker compose up -d --build
+```
+
+Lệnh trên sẽ tự động build và khởi chạy đủ cả 4 dịch vụ: **PostgreSQL (`5439`) + Adminer (`5050`) + Backend Java/jCardSim (`8081`, TCP Port `9025–9030`) + Web Nginx (`5173`)**.
+
+Dừng Docker:
+```powershell
+docker compose down
+```
+
+### Cách 2: Chạy trực tiếp trên Windows PowerShell (Dev mode)
 
 ```powershell
 .\check-env.ps1
