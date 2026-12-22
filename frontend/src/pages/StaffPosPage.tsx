@@ -78,6 +78,7 @@ export function StaffPosPage({
   const [debitInput, setDebitInput] = useState('120000');
   const [eligibleInput, setEligibleInput] = useState('120000');
   const [debitNote, setDebitNote] = useState('');
+  const [debitPreviewOpen, setDebitPreviewOpen] = useState(false);
 
   // Top-up states (2-step anti-mistake)
   const [topupAmount, setTopupAmount] = useState('200000');
@@ -144,8 +145,7 @@ export function StaffPosPage({
     onToast('info', `Đã nạp lịch hẹn của ${b.customerName} (${money.format(b.totalAmount)} ₫) vào hóa đơn.`);
   };
 
-  const handleDebit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeDebit = async () => {
     if (!card) return;
     setFormErr('');
     if (effectiveDebit < 1) {
@@ -171,6 +171,7 @@ export function StaffPosPage({
       );
       setPinPadValue('');
       setActiveBookingId(null);
+      setDebitPreviewOpen(false);
       await onRefresh();
     } catch (err) {
       onToast('err', err instanceof Error ? err.message : 'Thanh toán không thành công');
@@ -178,6 +179,16 @@ export function StaffPosPage({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleDebit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!card || effectiveDebit < 1) {
+      setFormErr('Vui lòng chọn ít nhất 1 dịch vụ cần thanh toán.');
+      return;
+    }
+    setFormErr('');
+    setDebitPreviewOpen(true);
   };
 
   const handleCreateChallenge = async (e: React.FormEvent) => {
@@ -687,6 +698,29 @@ export function StaffPosPage({
               <button type="submit" className="btn btn-primary" disabled={isDisabled}>
                 <CheckCircle2 size={16} /> Thanh toán hóa đơn
               </button>
+              {debitPreviewOpen && (
+                <div className="receipt-modal" role="dialog" aria-modal="true" aria-label="Xác nhận hóa đơn">
+                  <div className="receipt-modal-card">
+                    <div className="receipt-modal-head">
+                      <div><Receipt size={18} /> Xem trước hóa đơn</div>
+                      <button type="button" className="icon-btn" onClick={() => setDebitPreviewOpen(false)} aria-label="Đóng">×</button>
+                    </div>
+                    <div className="receipt-rows">
+                      {!customDebitMode && posMenu.filter((m) => selectedMenuIds.includes(m.id)).map((item) => (
+                        <div className="receipt-row" key={item.id}><span>{item.name}</span><strong>{money.format(item.price)} ₫</strong></div>
+                      ))}
+                      {customDebitMode && <div className="receipt-row"><span>{debitNote || 'Thanh toán tùy chỉnh'}</span><strong>{money.format(effectiveDebit)} ₫</strong></div>}
+                      <div className="receipt-row receipt-total"><span>Tổng cộng</span><strong>{money.format(effectiveDebit)} ₫</strong></div>
+                      <div className="receipt-row"><span>Dự kiến tích điểm</span><strong>+{Math.floor(effectiveEligible / 10000)} điểm</strong></div>
+                    </div>
+                    <p className="receipt-warning">Số dư hiện tại: {money.format(card?.balance ?? 0)} ₫. Chỉ trừ tiền sau khi bạn xác nhận.</p>
+                    <div className="receipt-actions">
+                      <button type="button" className="btn btn-secondary" onClick={() => setDebitPreviewOpen(false)}>Quay lại sửa</button>
+                      <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void executeDebit()}><CheckCircle2 size={16} /> Xác nhận trừ tiền</button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </form>
           )}
 
